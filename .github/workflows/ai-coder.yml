@@ -2,7 +2,7 @@ name: AI Coder Agent & Auto Deploy
 
 on:
   issues:
-    types: [opened, labeled]
+    types: [labeled]
   issue_comment:
     types: [created]
 
@@ -20,15 +20,12 @@ jobs:
   code-and-build:
     name: Build & Verify App
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     outputs:
       should_run: ${{ steps.ctx.outputs.should_run }}
       head_sha: ${{ steps.commit.outputs.head_sha }}
     if: >
-      (github.event_name == 'issues' && (
-        (github.event.action == 'opened' && contains(github.event.issue.labels.*.name, 'ai-code')) ||
-        (github.event.action == 'labeled' && github.event.label.name == 'ai-code')
-      )) ||
+      (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'ai-code') ||
       (github.event_name == 'issue_comment' && !github.event.issue.pull_request && (startsWith(github.event.comment.body, '/update') || startsWith(github.event.comment.body, '/fix')))
 
     steps:
@@ -110,7 +107,7 @@ jobs:
           fi
 
       - name: Post Failure Summary to Issue
-        if: failure() && steps.ctx.outputs.should_run == 'true'
+        if: (failure() || cancelled()) && steps.ctx.outputs.should_run == 'true'
         uses: actions/github-script@v7
         with:
           script: |
