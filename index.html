@@ -1,770 +1,417 @@
 <!DOCTYPE html>
-<html lang="he" dir="rtl">
+<html lang="en" dir="ltr">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>סורק מסמכים</title>
-<style>
-* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html, body { margin: 0; padding: 0; width: 100%; height: 100vh; overflow: hidden; font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif; background: #0b0d12; color: #e5e7eb; }
-body { max-width: 390px; margin: 0 auto; touch-action: none; }
-#app { width: 100%; height: 100vh; display: flex; flex-direction: column; position: relative; }
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no">
+  <meta name="theme-color" content="#0A0A0B">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>Document Scanner</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg-ink: #0A0A0B;
+      --surface: #141417;
+      --surface-elevated: #1C1C21;
+      --mint: #00D9A5;
+      --mint-dim: rgba(0, 217, 165, 0.15);
+      --danger: #FF4D4F;
+      --text-primary: #E8E8EA;
+      --text-secondary: #8A8A92;
+      --text-muted: #5A5A62;
+      --border-subtle: #2A2A30;
+      --border-focus: #00D9A5;
+      --shadow-soft: 0 4px 24px rgba(0, 0, 0, 0.4);
+      --shadow-strong: 0 8px 32px rgba(0, 0, 0, 0.5);
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --radius-full: 9999px;
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+    }
 
-/* Top toolbar */
-#toolbar-top { height: 56px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; background: #161a22; border-bottom: 1px solid #223; z-index: 20; flex-shrink: 0; }
-#toolbar-top h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: 0.2px; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; font-family: "Inter", system-ui, -apple-system, sans-serif; background: var(--bg-ink); color: var(--text-primary); }
+    body { max-width: 390px; margin: 0 auto; touch-action: none; }
 
-/* Viewer */
-#viewer { flex: 1; position: relative; background: #0b0d12; overflow: hidden; display: flex; align-items: center; justify-content: center; }
-#main-canvas { display: block; max-width: 100%; max-height: 100%; }
-.corner { position: absolute; width: 44px; height: 44px; background: #f59e0b; border: 2px solid #0b0d12; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; z-index: 20; box-shadow: 0 2px 10px rgba(0,0,0,0.5); }
-.corner::after { content: ""; position: absolute; inset: 5px; border: 1px solid rgba(255,255,255,0.7); border-radius: 50%; }
-#loupe { position: absolute; width: 150px; height: 150px; border: 2px solid #f59e0b; border-radius: 50%; background: #ffffff; pointer-events: none; z-index: 30; display: none; transform: translate(-50%, -110%); box-shadow: 0 4px 16px rgba(0,0,0,0.5); overflow: hidden; }
-#loupe-canvas { width: 100%; height: 100%; display: block; }
+    #app { width: 100%; height: 100vh; height: 100dvh; display: flex; flex-direction: column; position: relative; background: var(--bg-ink); }
 
-/* Bottom toolbar */
-#toolbar-bottom { height: 70px; display: flex; align-items: center; justify-content: space-between; padding: 8px 16px; background: #161a22; border-top: 1px solid #223; z-index: 20; flex-shrink: 0; gap: 8px; }
-#toolbar-bottom > * { flex: 1; }
+    /* Header */
+    #app-header { height: 60px; min-height: calc(60px + var(--safe-top)); padding-top: var(--safe-top); display: flex; align-items: center; justify-content: space-between; padding: 0 16px; background: var(--surface); border-bottom: 1px solid var(--border-subtle); z-index: 20; flex-shrink: 0; }
+    #app-header h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: -0.02em; color: var(--text-primary); }
+    .header-actions { display: flex; gap: 8px; }
+    .btn-icon { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; background: var(--surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); color: var(--text-secondary); cursor: pointer; transition: all 0.15s ease; }
+    .btn-icon:active { transform: scale(0.92); background: var(--border-subtle); color: var(--text-primary); }
+    .btn-icon svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
-/* Buttons */
-.btn-ghost { background: transparent; border: 1px solid #94a3b8; color: #e5e7eb; padding: 8px 14px; border-radius: 10px; font-size: 14px; cursor: pointer; font-family: inherit; }
-.btn-ghost:active { transform: scale(0.94); background: rgba(148,163,184,0.1); }
-.btn-primary { background: #f59e0b; border: none; color: #0b0d12; padding: 10px 18px; border-radius: 10px; font-weight: 800; font-size: 15px; cursor: pointer; font-family: inherit; }
-.btn-primary:active { transform: scale(0.94); }
+    /* Workspace */
+    #workspace { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 16px; gap: 16px; background: var(--bg-ink); overflow: hidden; position: relative; }
+    #image-frame { flex: 1; position: relative; background: var(--surface); border-radius: var(--radius-lg); overflow: hidden; display: flex; align-items: center; justify-content: center; min-height: 0; border: 1px solid var(--border-subtle); box-shadow: var(--shadow-soft); }
+    #source-canvas { display: block; max-width: 100%; max-height: 100%; }
+    #corner-layer { position: absolute; inset: 0; pointer-events: none; z-index: 10; }
 
-/* Filters panel */
-#panel-filters { position: absolute; inset: 0; background: #161a22; z-index: 40; display: none; flex-direction: column; padding: 16px; gap: 14px; border-right: 1px solid #223; }
-.filter-group { display: flex; gap: 8px; flex-wrap: wrap; }
-.filter-chip { padding: 8px 12px; border: 1px solid #94a3b8; border-radius: 22px; background: transparent; color: #94a3b8; font-size: 14px; cursor: pointer; font-family: inherit; }
-.filter-chip.active { background: #f59e0b; color: #0b0d12; border-color: #f59e0b; font-weight: 800; }
-.slider-group { display: flex; flex-direction: column; gap: 6px; }
-.slider-group label { font-size: 13px; color: #94a3b8; }
-.slider-range { -webkit-appearance: none; width: 100%; height: 6px; background: #33414c; border-radius: 3px; outline: none; accent-color: #f59e0b; cursor: pointer; }
+    /* Corner handles */
+    .corner-handle { position: absolute; width: 28px; height: 28px; border: 2px solid var(--mint); border-radius: 50%; background: var(--bg-ink); transform: translate(-50%, -50%); pointer-events: auto; touch-action: none; z-index: 20; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4), 0 0 0 2px var(--bg-ink); transition: transform 0.1s ease, box-shadow 0.1s ease; }
+    .corner-handle::after { content: ""; position: absolute; inset: 4px; border: 1px solid rgba(255, 255, 255, 0.3); border-radius: 50%; pointer-events: none; }
+    .corner-handle:active, .corner-handle.dragging { transform: translate(-50%, -50%) scale(1.25); box-shadow: 0 0 0 4px var(--mint-dim), 0 4px 16px rgba(0, 217, 165, 0.3); }
+    .corner-handle[data-corner="tl"] { cursor: nwse-resize; }
+    .corner-handle[data-corner="tr"] { cursor: nesw-resize; }
+    .corner-handle[data-corner="br"] { cursor: nwse-resize; }
+    .corner-handle[data-corner="bl"] { cursor: nesw-resize; }
 
-/* Page manager */
-#page-manager { position: absolute; inset: 0; background: #161a22; z-index: 40; display: none; flex-direction: column; padding: 16px; border-right: 1px solid #223; }
-#page-manager h2 { margin: 0 0 12px 0; font-size: 18px; font-weight: 700; }
-#page-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
-.page-item { display: flex; align-items: center; gap: 12px; background: #0b0d12; padding: 10px; border-radius: 10px; border: 1px solid #223; }
-.drag-handle { width: 34px; height: 34px; background: #33414c; border-radius: 8px; display: flex; align-items: center; justify-content: center; color: #94a3b8; cursor: grab; flex-shrink: 0; font-size: 18px; line-height: 1; }
-.drag-handle:active { cursor: grabbing; background: #475569; }
-.page-thumb { width: 56px; height: 76px; object-fit: cover; border-radius: 6px; background: #1e293b; flex-shrink: 0; border: 1px solid #223; }
-.page-info { flex: 1; min-width: 0; font-size: 14px; color: #e5e7eb; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.delete_btn { background: transparent; border: 1px solid #ef4444; color: #ef4444; padding: 6px 10px; border-radius: 6px; font-size: 13px; cursor: pointer; font-family: inherit; flex-shrink: 0; }
-.delete_btn:active { background: rgba(239,68,68,0.15); }
+    /* Quad outline and mask */
+    #quad-outline { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
+    #quad-outline svg { width: 100%; height: 100%; display: block; }
+    #quad-mask { position: absolute; inset: 0; pointer-events: none; z-index: 6; display: block; }
 
-/* Export sheet */
-#export-sheet { position: absolute; inset: 0; background: #161a22; z-index: 40; display: none; flex-direction: column; padding: 24px 16px; gap: 12px; border-right: 1px solid #223; }
-#export-sheet h2 { margin: 0 0 16px 0; font-size: 18px; font-weight: 700; }
+    /* Loupe */
+    #loupe { position: absolute; width: 110px; height: 110px; border: 2px solid #FFFFFF; border-radius: 50%; background: #FFFFFF; pointer-events: none; z-index: 30; display: none; transform: translate(-50%, calc(-100% - 28px)); box-shadow: var(--shadow-strong); overflow: hidden; }
+    #loupe-canvas { width: 100%; height: 100%; display: block; }
+    #loupe-crosshair { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
+    #loupe-crosshair::before, #loupe-crosshair::after { content: ""; position: absolute; background: rgba(255, 255, 255, 0.9); box-shadow: 0 0 2px rgba(0, 0, 0, 0.5); }
+    #loupe-crosshair::before { left: 50%; top: 0; bottom: 0; width: 1px; transform: translateX(-50%); }
+    #loupe-crosshair::after { top: 50%; left: 0; right: 0; height: 1px; transform: translateY(-50%); }
 
-/* Toast */
-#toast { position: absolute; bottom: 110px; left: 50%; transform: translateX(-50%); background: #161a22; color: #e5e7eb; padding: 10px 16px; border-radius: 10px; border: 1px solid #33414c; font-size: 14px; z-index: 50; display: none; white-space: nowrap; box-shadow: 0 4px 16px rgba(0,0,0,0.5); }
+    /* Bottom controls bar */
+    #bottom-controls { height: 112px; min-height: calc(112px + var(--safe-bottom)); padding-bottom: var(--safe-bottom); display: flex; flex-direction: column; gap: 8px; padding: 8px 16px; background: var(--surface); border-top: 1px solid var(--border-subtle); z-index: 20; flex-shrink: 0; }
+    .control-row { display: flex; align-items: center; gap: 10px; }
+    .control-row.primary-actions { justify-content: center; }
+    .control-row.secondary-actions { justify-content: center; flex-wrap: wrap; gap: 8px; }
 
-/* Hidden file input */
-#file-input { display: none; }
+    /* Buttons */
+    .btn-primary { flex: 0 0 170px; height: 48px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; background: var(--mint); border: none; border-radius: var(--radius-md); color: var(--bg-ink); font-family: inherit; font-size: 15px; font-weight: 700; letter-spacing: 0.01em; cursor: pointer; transition: all 0.15s ease; box-shadow: 0 2px 8px rgba(0, 217, 165, 0.3); }
+    .btn-primary:active { transform: scale(0.96); box-shadow: 0 1px 4px rgba(0, 217, 165, 0.3); }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+    .btn-primary svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
 
-/* Press scale feedback for corners */
-#app[data-state="editing"] .corner:active { transform: translate(-50%, -50%) scale(1.25); }
-</style>
+    .btn-secondary { flex: 0 0 auto; height: 40px; padding: 0 16px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: var(--surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); color: var(--text-secondary); font-family: inherit; font-size: 14px; font-weight: 600; cursor: pointer; transition: all 0.15s ease; }
+    .btn-secondary:active { transform: scale(0.96); background: var(--border-subtle); color: var(--text-primary); border-color: var(--border-focus); }
+    .btn-secondary:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-secondary svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+    .btn-danger { flex: 0 0 auto; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; background: transparent; border: 1px solid var(--danger); border-radius: var(--radius-md); color: var(--danger); cursor: pointer; transition: all 0.15s ease; }
+    .btn-danger:active { background: rgba(255, 77, 79, 0.15); transform: scale(0.92); }
+    .btn-danger svg { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* Responsive secondary action buttons - wrap to two lines on narrow viewports */
+    .control-row.secondary-actions .btn-secondary,
+    .control-row.secondary-actions .btn-primary {
+      flex: 1 1 130px;
+      min-width: 110px;
+      max-width: 170px;
+      padding: 0 12px;
+      font-size: 13px;
+    }
+
+    .control-row.secondary-actions .btn-primary {
+      height: 44px;
+    }
+
+    /* File inputs */
+    .file-input-wrapper { position: absolute; inset: 0; opacity: 0; pointer-events: none; }
+    .file-input-wrapper:has(input:focus-visible) + .btn-primary { outline: 2px solid var(--mint); outline-offset: 2px; }
+    input[type="file"] { width: 100%; height: 100%; cursor: pointer; opacity: 0; }
+
+    /* Filter strip */
+    #filter-strip { display: none; flex-direction: column; gap: 12px; padding: 16px; background: var(--surface); border-radius: var(--radius-lg); border: 1px solid var(--border-subtle); box-shadow: var(--shadow-soft); position: absolute; bottom: calc(112px + var(--safe-bottom) + 16px); left: 16px; right: 16px; z-index: 15; max-height: 200px; overflow-y: auto; }
+    #filter-strip.visible { display: flex; animation: slideUp 0.2s ease; }
+    @keyframes slideUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+    .filter-modes { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; }
+    .filter-mode { flex: 0 0 auto; min-width: 96px; height: 40px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 14px; background: var(--surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-full); color: var(--text-secondary); font-family: inherit; font-size: 13px; font-weight: 600; cursor: pointer; scroll-snap-align: start; transition: all 0.15s ease; white-space: nowrap; }
+    .filter-mode:active { transform: scale(0.96); }
+    .filter-mode.active { background: var(--mint); border-color: var(--mint); color: var(--bg-ink); box-shadow: 0 2px 8px rgba(0, 217, 165, 0.3); }
+    .filter-mode svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+    .filter-adjustments { display: flex; flex-direction: column; gap: 10px; }
+    .adjustment-row { display: flex; align-items: center; gap: 12px; }
+    .adjustment-row label { min-width: 80px; font-size: 13px; font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
+    .adjustment-row input[type="range"] { flex: 1; height: 4px; -webkit-appearance: none; appearance: none; background: var(--border-subtle); border-radius: 2px; outline: none; accent-color: var(--mint); cursor: pointer; }
+    .adjustment-row input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; border-radius: 50%; background: var(--mint); border: 2px solid var(--bg-ink); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3); cursor: pointer; transition: transform 0.1s ease; }
+    .adjustment-row input[type="range"]::-webkit-slider-thumb:active { transform: scale(1.2); }
+    .adjustment-row input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius: 50%; background: var(--mint); border: 2px solid var(--bg-ink); box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3); cursor: pointer; }
+    .adjustment-row output { min-width: 36px; text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text-primary); font-weight: 600; }
+
+    /* Filmstrip */
+    #filmstrip { display: none; height: 90px; padding: 8px 16px; background: var(--surface); border-radius: var(--radius-lg); border: 1px solid var(--border-subtle); box-shadow: var(--shadow-soft); position: absolute; bottom: calc(112px + var(--safe-bottom) + 16px); left: 16px; right: 16px; z-index: 15; overflow: hidden; }
+    #filmstrip.visible { display: flex; flex-direction: column; animation: slideUp 0.2s ease; }
+    #filmstrip-header { display: flex; align-items: center; justify-content: space-between; height: 24px; margin-bottom: 4px; }
+    #filmstrip-header h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: 0.05em; }
+    #filmstrip-list { flex: 1; display: flex; gap: 8px; overflow-x: auto; padding: 4px 4px 8px; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch; }
+    .filmstrip-item { flex: 0 0 72px; height: 72px; position: relative; border-radius: var(--radius-sm); overflow: hidden; scroll-snap-align: start; background: var(--surface-elevated); border: 2px solid transparent; transition: border-color 0.15s ease, transform 0.15s ease; cursor: pointer; }
+    .filmstrip-item:active { transform: scale(0.98); }
+    .filmstrip-item.active { border-color: var(--mint); box-shadow: 0 0 0 2px var(--mint-dim); }
+    .filmstrip-item.dragging { opacity: 0.6; transform: scale(1.05); z-index: 100; box-shadow: var(--shadow-strong); }
+    .filmstrip-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .filmstrip-item .delete-btn { position: absolute; top: -6px; right: -6px; width: 24px; height: 24px; display: flex; align-items: center; justify-content: center; background: var(--danger); border: 2px solid var(--bg-ink); border-radius: 50%; color: white; opacity: 0; cursor: pointer; transition: opacity 0.15s ease, transform 0.15s ease; z-index: 10; }
+    .filmstrip-item:hover .delete-btn, .filmstrip-item:active .delete-btn { opacity: 1; transform: scale(1.1); }
+    .filmstrip-item .delete-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+    .filmstrip-item .page-number { position: absolute; bottom: 4px; left: 4px; right: 4px; font-size: 10px; font-weight: 700; color: var(--text-primary); text-align: center; background: linear-gradient(to top, rgba(0,0,0,0.7), transparent); padding: 2px 0; border-radius: 0 0 var(--radius-sm) var(--radius-sm); }
+    .filmstrip-add { flex: 0 0 72px; height: 72px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; border: 2px dashed var(--border-subtle); border-radius: var(--radius-sm); background: transparent; color: var(--text-muted); cursor: pointer; transition: all 0.15s ease; }
+    .filmstrip-add:active { border-color: var(--mint); color: var(--mint); background: var(--mint-dim); transform: scale(0.98); }
+    .filmstrip-add svg { width: 24px; height: 24px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+    .filmstrip-add span { font-size: 11px; font-weight: 600; }
+
+    /* Error banner */
+    #error-banner { display: none; padding: 10px 16px; background: rgba(255, 77, 79, 0.15); border-bottom: 1px solid var(--danger); color: var(--danger); font-size: 13px; font-weight: 500; z-index: 25; animation: slideDown 0.2s ease; }
+    #error-banner.visible { display: block; }
+    @keyframes slideDown { from { opacity: 0; transform: translateY(-100%); } to { opacity: 1; transform: translateY(0); } }
+    #error-banner button { margin-left: 12px; padding: 4px 10px; background: var(--danger); border: none; border-radius: var(--radius-sm); color: white; font-family: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+    #error-banner button:active { transform: scale(0.95); }
+
+    /* Toast */
+    #toast { position: fixed; bottom: calc(112px + var(--safe-bottom) + 16px); left: 50%; transform: translateX(-50%) translateY(100px); background: var(--surface-elevated); color: var(--text-primary); padding: 12px 20px; border-radius: var(--radius-md); border: 1px solid var(--border-subtle); font-size: 14px; font-weight: 500; z-index: 50; opacity: 0; box-shadow: var(--shadow-strong); transition: all 0.25s ease; pointer-events: none; white-space: nowrap; max-width: calc(100% - 32px); text-align: center; }
+    #toast.visible { transform: translateX(-50%) translateY(0); opacity: 1; }
+
+    /* Panels (for modals like export) */
+    .panel { position: fixed; inset: 0; background: var(--surface); z-index: 40; display: none; flex-direction: column; padding: 24px 16px; gap: 16px; overflow-y: auto; }
+    .panel.visible { display: flex; animation: fadeIn 0.2s ease; }
+    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+    .panel-header { display: flex; align-items: center; justify-content: space-between; padding-bottom: 8px; border-bottom: 1px solid var(--border-subtle); }
+    .panel-header h2 { margin: 0; font-size: 18px; font-weight: 700; }
+    .panel-close { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; background: transparent; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); color: var(--text-secondary); cursor: pointer; transition: all 0.15s ease; }
+    .panel-close:active { background: var(--border-subtle); color: var(--text-primary); transform: scale(0.95); }
+    .panel-close svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+    .export-options { display: flex; flex-direction: column; gap: 12px; }
+    .export-btn { display: flex; align-items: center; justify-content: center; gap: 12px; height: 56px; padding: 0 20px; background: var(--surface-elevated); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); color: var(--text-primary); font-family: inherit; font-size: 16px; font-weight: 600; cursor: pointer; transition: all 0.15s ease; }
+    .export-btn:active { background: var(--border-subtle); transform: scale(0.98); }
+    .export-btn.primary { background: var(--mint); border-color: var(--mint); color: var(--bg-ink); }
+    .export-btn.primary:active { background: #00c092; }
+    .export-btn svg { width: 22px; height: 22px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* Empty state */
+    #empty-state { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px; text-align: center; color: var(--text-secondary); z-index: 5; pointer-events: none; }
+    #empty-state svg { width: 120px; height: 120px; stroke: var(--border-subtle); fill: none; stroke-width: 1.5; opacity: 0.6; }
+    #empty-state p { margin: 0; font-size: 15px; font-weight: 500; color: var(--text-secondary); max-width: 280px; line-height: 1.5; }
+    #empty-state .hint { font-size: 13px; color: var(--text-muted); font-weight: 400; }
+
+    /* Scanning state - hide corners */
+    #app[data-state="scanning"] .corner-handle { display: none; }
+    #app[data-state="scanning"] #quad-outline { display: none; }
+    #app[data-state="scanning"] #quad-mask { display: none; }
+
+    /* Editing state */
+    #app[data-state="editing"] #image-frame { touch-action: none; }
+
+    /* Focus visible for accessibility */
+    *:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
+
+    /* Reduced motion */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+    }
+  </style>
 </head>
 <body>
-<div id="app" data-state="idle" data-filter="original">
-  <div id="toolbar-top">
-    <h1>סורק מסמכים</h1>
-    <button class="btn-ghost" id="btn-menu">תפריט</button>
-  </div>
-
-  <div id="viewer">
-    <canvas id="main-canvas"></canvas>
-    <div class="corner" data-corner="tl"></div>
-    <div class="corner" data-corner="tr"></div>
-    <div class="corner" data-corner="br"></div>
-    <div class="corner" data-corner="bl"></div>
-    <input type="file" id="file-input" accept="image/*" capture="environment">
-    <div id="loupe"><canvas id="loupe-canvas" width="150" height="150"></canvas></div>
-  </div>
-
-  <div id="toolbar-bottom">
-    <button class="btn-ghost" id="btn-auto">זיהוי אוטומטי</button>
-    <button class="btn-ghost" id="btn-reset">איפוס</button>
-    <button class="btn-primary" id="btn-scan">ישור וסריקה</button>
-  </div>
-
-  <div id="panel-filters">
-    <div class="filter-group">
-      <button class="filter-chip active" data-filter="original">מקורי</button>
-      <button class="filter-chip" data-filter="enhanced">צבע משופר</button>
-      <button class="filter-chip" data-filter="bw">שחור לבן נקי</button>
+  <div id="app" data-state="idle" data-filter="original">
+    <!-- Error banner -->
+    <div id="error-banner" role="alert" aria-live="polite">
+      <span id="error-message"></span>
+      <button type="button" id="error-dismiss" aria-label="Dismiss">Dismiss</button>
     </div>
-    <div class="slider-group">
-      <label>ניגודיות</label>
-      <input type="range" class="slider-range" id="slider-contrast" min="0.5" max="2" step="0.1" value="1">
+
+    <!-- Header -->
+    <header id="app-header" role="banner">
+      <h1>Document Scanner</h1>
+      <div class="header-actions">
+        <button type="button" class="btn-icon" id="btn-settings" aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Workspace -->
+    <main id="workspace" role="main">
+      <div id="image-frame">
+        <canvas id="source-canvas" aria-hidden="true"></canvas>
+        <div id="corner-layer" aria-hidden="true">
+          <!-- Quad outline -->
+          <div id="quad-outline" aria-hidden="true">
+            <svg viewBox="0 0 1 1" preserveAspectRatio="none">
+              <polygon id="quad-polygon" points="0,0 1,0 1,1 0,1" fill="none" stroke="var(--mint)" stroke-width="0.004" vector-effect="non-scaling-stroke"/>
+            </svg>
+          </div>
+          <!-- Quad mask canvas (draws dimmed area OUTSIDE the quad) -->
+          <canvas id="quad-mask" aria-hidden="true"></canvas>
+
+          <!-- Corner handles -->
+          <button type="button" class="corner-handle" data-corner="tl" aria-label="Top-left corner" aria-roledescription="draggable corner" tabindex="0"></button>
+          <button type="button" class="corner-handle" data-corner="tr" aria-label="Top-right corner" aria-roledescription="draggable corner" tabindex="0"></button>
+          <button type="button" class="corner-handle" data-corner="br" aria-label="Bottom-right corner" aria-roledescription="draggable corner" tabindex="0"></button>
+          <button type="button" class="corner-handle" data-corner="bl" aria-label="Bottom-left corner" aria-roledescription="draggable corner" tabindex="0"></button>
+        </div>
+
+        <!-- Loupe -->
+        <div id="loupe" aria-hidden="true">
+          <canvas id="loupe-canvas" aria-hidden="true"></canvas>
+          <div id="loupe-crosshair" aria-hidden="true"></div>
+        </div>
+
+        <!-- Empty state -->
+        <div id="empty-state" aria-hidden="true">
+          <svg viewBox="0 0 200 200" preserveAspectRatio="xMidYMid meet">
+            <!-- Desk surface -->
+            <path d="M10 160 L190 160 L190 190 L10 190 Z" fill="var(--surface-elevated)" stroke="var(--border-subtle)" stroke-width="1"/>
+            <path d="M10 160 L190 160" stroke="var(--border-subtle)" stroke-width="1"/>
+            <!-- Document paper with shadow -->
+            <polygon points="40,140 160,130 155,60 35,70" fill="white" filter="drop-shadow(0 8px 16px rgba(0,0,0,0.2))"/>
+            <polygon points="40,140 160,130 155,60 35,70" fill="none" stroke="var(--border-subtle)" stroke-width="1.5"/>
+            <!-- Text lines -->
+            <line x1="55" y1="95" x2="140" y2="92" stroke="var(--text-muted)" stroke-width="1.2" opacity="0.6"/>
+            <line x1="55" y1="110" x2="130" y2="108" stroke="var(--text-muted)" stroke-width="1.2" opacity="0.6"/>
+            <line x1="55" y1="125" x2="145" y2="124" stroke="var(--text-muted)" stroke-width="1.2" opacity="0.6"/>
+            <line x1="55" y1="140" x2="120" y2="140" stroke="var(--text-muted)" stroke-width="1.2" opacity="0.6"/>
+          </svg>
+          <p>No document loaded. Tap <strong>Upload from Gallery</strong> or <strong>Take Photo</strong> to begin.</p>
+          <p class="hint">Adjust the corners to frame your document, then tap <strong>Straighten / Scan</strong>.</p>
+        </div>
+      </div>
+
+      <!-- Filter strip (appears after scan) -->
+      <div id="filter-strip" role="region" aria-label="Filter controls" aria-hidden="true">
+        <div class="filter-modes" role="tablist" aria-label="Filter modes">
+          <button type="button" class="filter-mode" data-filter="original" role="tab" aria-selected="true" aria-controls="filter-original">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 12l3 3 7-7"/></svg>
+            <span>Original</span>
+          </button>
+          <button type="button" class="filter-mode" data-filter="enhanced" role="tab" aria-selected="false" aria-controls="filter-enhanced">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2v20M2 12h20"/></svg>
+            <span>Enhanced Color</span>
+          </button>
+          <button type="button" class="filter-mode" data-filter="bw" role="tab" aria-selected="false" aria-controls="filter-bw">
+            <svg viewBox="0 024"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+            <span>Clean B&W Scan</span>
+          </button>
+        </div>
+        <div class="filter-adjustments">
+          <div class="adjustment-row">
+            <label for="slider-contrast">Contrast</label>
+            <input type="range" id="slider-contrast" min="0.5" max="2" step="0.05" value="1" aria-label="Contrast adjustment">
+            <output for="slider-contrast" id="contrast-value">1.00</output>
+          </div>
+          <div class="adjustment-row">
+            <label for="slider-brightness">Brightness</label>
+            <input type="range" id="slider-brightness" min="0.5" max="2" step="0.05" value="1" aria-label="Brightness adjustment">
+            <output for="slider-brightness" id="brightness-value">1.00</output>
+          </div>
+        </div>
+      </div>
+
+      <!-- Filmstrip (appears when multiple pages) -->
+      <div id="filmstrip" role="region" aria-label="Document pages" aria-hidden="true">
+        <div id="filmstrip-header">
+          <h3>Pages</h3>
+          <button type="button" class="btn-icon" id="btn-close-filmstrip" aria-label="Close pages" style="width:32px;height:32px;">
+            <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div id="filmstrip-list" role="listbox" aria-label="Page thumbnails"></div>
+      </div>
+    </main>
+
+    <!-- Bottom controls -->
+    <footer id="bottom-controls" role="contentinfo">
+      <!-- Primary actions row -->
+      <div class="control-row primary-actions">
+        <div class="file-input-wrapper" id="wrapper-gallery">
+          <input type="file" id="file-gallery" accept="image/*" capture="none" aria-label="Upload from gallery">
+        </div>
+        <button type="button" class="btn-primary" id="btn-gallery">
+          <svg viewBox="0 0 24 24"><path d="M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2z"/><polyline points="17 21 12 16 7 21"/><line x1="12" y1="21" x2="12" y2="9"/></svg>
+          <span>Upload from Gallery</span>
+        </button>
+
+        <div class="file-input-wrapper" id="wrapper-camera">
+          <input type="file" id="file-camera" accept="image/*" capture="environment" aria-label="Take photo">
+        </div>
+        <button type="button" class="btn-primary" id="btn-camera">
+          <svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span>Take Photo</span>
+        </button>
+      </div>
+
+      <!-- Secondary actions row -->
+      <div class="control-row secondary-actions">
+        <button type="button" class="btn-secondary" id="btn-autodetect" disabled aria-label="Auto-detect document edges">
+          <svg viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+          <span>Auto-Detect Edges</span>
+        </button>
+        <button type="button" class="btn-secondary" id="btn-reset" disabled aria-label="Reset corners to image bounds">
+          <svg viewBox="0 0 24 24"><polyline points="1 4 1 10 7 10"/><polyline points="23 20 23 14 17 14"/><path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15"/></svg>
+          <span>Reset Corners</span>
+        </button>
+        <button type="button" class="btn-primary" id="btn-scan" disabled aria-label="Straighten and scan document">
+          <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
+          <span>Straighten / Scan</span>
+        </button>
+      </div>
+    </footer>
+
+    <!-- Toast -->
+    <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Export panel -->
+    <div id="export-panel" class="panel" role="dialog" aria-modal="true" aria-labelledby="export-title" aria-hidden="true">
+      <div class="panel-header">
+        <h2 id="export-title">Export Document</h2>
+        <button type="button" class="panel-close" id="btn-close-export" aria-label="Close export panel">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div class="export-options">
+        <button type="button" class="export-btn primary" id="btn-download-pdf">
+          <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
+          <span>Download as PDF</span>
+        </button>
+        <button type="button" class="export-btn" id="btn-download-zip">
+          <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          <span>Download as Images (ZIP)</span>
+        </button>
+        <button type="button" class="export-btn" id="btn-download-single">
+          <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>Download Current Page</span>
+        </button>
+      </div>
     </div>
-    <div class="slider-group">
-      <label>בהירות</label>
-      <input type="range" class="slider-range" id="slider-brightness" min="0.5" max="2" step="0.1" value="1">
+
+    <!-- Page manager panel (for reorder/delete) -->
+    <div id="page-manager" class="panel" role="dialog" aria-modal="true" aria-labelledby="manager-title" aria-hidden="true">
+      <div class="panel-header">
+        <h2 id="manager-title">Manage Pages</h2>
+        <button type="button" class="panel-close" id="btn-close-manager" aria-label="Close page manager">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
+      <div id="page-list" role="listbox" aria-label="Pages"></div>
     </div>
-    <button class="btn-ghost" id="btn-close-filters">סגור פילטרים</button>
   </div>
 
-  <div id="page-manager">
-    <h2>עמודים</h2>
-    <div id="page-list"></div>
-    <div style="display:flex; gap:8px; margin-top:12px;">
-      <button class="btn-primary" id="btn-add-page">הוסף עמוד</button>
-      <button class="btn-ghost" id="btn-close-manager">סגור</button>
-    </div>
-  </div>
+  <!-- Inline SVG icons for reuse (referenced via <use>) -->
+  <svg style="display:none;" aria-hidden="true">
+    <symbol id="icon-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></symbol>
+    <symbol id="icon-gallery" viewBox="0 0 24 24"><path d="M21 19V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2z"/><polyline points="17 21 12 16 7 21"/><line x1="12" y1="21" x2="12" y2="9"/></symbol>
+    <symbol id="icon-camera" viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></symbol>
+    <symbol id="icon-autodetect" viewBox="0 0 24 24"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></symbol>
+    <symbol id="icon-reset" viewBox="0 0 24 24"><polyline points="1 4 1 10 7 10"/><polyline points="23 20 23 14 17 14"/><path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15"/></symbol>
+    <symbol id="icon-scan" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></symbol>
+    <symbol id="icon-original" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 12l3 3 7-7"/></symbol>
+    <symbol id="icon-enhanced" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2v20M2 12h20"/></symbol>
+    <symbol id="icon-bw" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></symbol>
+    <symbol id="icon-add" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></symbol>
+    <symbol id="icon-delete" viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="icon-pdf" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></symbol>
+    <symbol id="icon-zip" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></symbol>
+  </svg>
 
-  <div id="export-sheet">
-    <h2>הורדה</h2>
-    <button class="btn-primary" id="btn-download-single">הורד עמוד בודד</button>
-    <button class="btn-primary" id="btn-download-all">הורד את כל העמודים</button>
-    <button class="btn-ghost" id="btn-close-export">סגור</button>
-  </div>
-
-  <div id="toast"></div>
-</div>
-
-<script>
-(function(){
-  const APP = {
-    pages: [],
-    currentIndex: 0,
-    state: 'idle',
-    filter: 'original',
-    contrast: 1,
-    brightness: 1,
-    dragging: null,
-    touchId: null,
-    startCorner: null,
-    startTouch: null,
-    loupeActive: false,
-    loupeX: 0,
-    loupeY: 0,
-
-    canvas: document.getElementById('main-canvas'),
-    ctx: null,
-    viewer: document.getElementById('viewer'),
-    loupeEl: document.getElementById('loupe'),
-    loupeCtx: document.getElementById('loupe-canvas').getContext('2d'),
-    fileInput: document.getElementById('file-input'),
-    appEl: document.getElementById('app'),
-    toastEl: document.getElementById('toast'),
-
-    // Image rect inside canvas (display coords)
-    imgRect: { x: 0, y: 0, w: 0, h: 0 },
-    scale: 1,
-
-    init: function(){
-      this.ctx = this.canvas.getContext('2d', { alpha: false });
-      this.bindUI();
-      window.addEventListener('resize', () => this.resize());
-      this.resize();
-      this.loadSample();
-    },
-
-    bindUI: function(){
-      // File input
-      this.fileInput.addEventListener('change', (e) => {
-        const file = e.target.files && e.target.files[0];
-        if (!file) return;
-        const url = URL.createObjectURL(file);
-        this.loadImageFromUrl(url);
-      });
-
-      // Top menu -> open file input
-      document.getElementById('btn-menu').addEventListener('click', () => this.fileInput.click());
-
-      // Bottom toolbar
-      document.getElementById('btn-auto').addEventListener('click', () => this.autoDetect());
-      document.getElementById('btn-reset').addEventListener('click', () => this.resetCorners());
-      document.getElementById('btn-scan').addEventListener('click', () => this.scan());
-
-      // Corner touch events
-      document.querySelectorAll('.corner').forEach(el => {
-        el.addEventListener('touchstart', (e) => this.onCornerTouchStart(e, el.dataset.corner), { passive: false });
-        el.addEventListener('mousedown', (e) => this.onCornerMouseStart(e, el.dataset.corner));
-      });
-
-      // Window touch move/end for dragging
-      window.addEventListener('touchmove', (e) => this.onTouchMove(e), { passive: false });
-      window.addEventListener('touchend', (e) => this.onTouchEnd(e));
-      window.addEventListener('mouseup', () => this.onTouchEnd());
-
-      // Filters
-      document.querySelectorAll('.filter-chip').forEach(chip => {
-        chip.addEventListener('click', () => {
-          this.filter = chip.dataset.filter;
-          this.appEl.setAttribute('data-filter', this.filter);
-          document.querySelectorAll('.filter-chip').forEach(c => c.classList.toggle('active', c === chip));
-          this.renderPreview();
-        });
-      });
-      document.getElementById('slider-contrast').addEventListener('input', (e) => {
-        this.contrast = parseFloat(e.target.value);
-        this.renderPreview();
-      });
-      document.getElementById('slider-brightness').addEventListener('input', (e) => {
-        this.brightness = parseFloat(e.target.value);
-        this.renderPreview();
-      });
-      document.getElementById('btn-close-filters').addEventListener('click', () => this.closePanel('panel-filters'));
-
-      // Page manager
-      document.getElementById('btn-add-page').addEventListener('click', () => this.fileInput.click());
-      document.getElementById('btn-close-manager').addEventListener('click', () => this.closePanel('page-manager'));
-      document.getElementById('page-list').addEventListener('touchstart', (e) => this.onPageListTouchStart(e), { passive: false });
-      document.getElementById('page-list').addEventListener('touchmove', (e) => this.onPageListTouchMove(e), { passive: false });
-      document.getElementById('page-list').addEventListener('touchend', (e) => this.onPageListTouchEnd(e));
-
-      // Export
-      document.getElementById('btn-download-single').addEventListener('click', () => this.downloadSingle());
-      document.getElementById('btn-download-all').addEventListener('click', () => this.downloadAll());
-      document.getElementById('btn-close-export').addEventListener('click', () => this.closePanel('export-sheet'));
-    },
-
-    resize: function(){
-      const v = this.viewer;
-      const rect = v.getBoundingClientRect();
-      this.canvas.width = rect.width;
-      this.canvas.height = rect.height;
-      this.ctx = this.canvas.getContext('2d', { alpha: false });
-      if (this.pages.length > 0) {
-        this.drawViewer();
-      }
-    },
-
-    loadSample: function(){
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900"><rect width="100%" height="100%" fill="#d8d8d8"/><polygon points="120,100 1080,180 1000,760 160,700" fill="#ffffff" stroke="#999999" stroke-width="4"/><line x1="200" y1="260" x2="950" y2="300" stroke="#bbb" stroke-width="2"/><line x1="200" y1="340" x2="900" y2="390" stroke="#bbb" stroke-width="2"/><line x1="200" y1="420" x2="850" y2="480" stroke="#bbb" stroke-width="2"/><line x1="200" y1="500" x2="800" y2="570" stroke="#bbb" stroke-width="2"/><line x1="200" y1="580" x2="750" y2="660" stroke="#bbb" stroke-width="2"/><text x="600" y="640" font-size="34" text-anchor="middle" fill="#999999">דוגמת מסמך סרוק</text></svg>`;
-      const blob = new Blob([svg], { type: 'image/svg+xml' });
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => {
-        URL.revokeObjectURL(url);
-        this.addPageFromImage(img, true);
-      };
-      img.src = url;
-    },
-
-    loadImageFromUrl: function(url){
-      const img = new Image();
-      img.onload = () => this.addPageFromImage(img, false);
-      img.src = url;
-    },
-
-    addPageFromImage: function(img, isSample){
-      const page = {
-        id: Date.now() + Math.random(),
-        img: img,
-        corners: [
-          { x: 0, y: 0 },
-          { x: img.width, y: 0 },
-          { x: img.width, y: img.height },
-          { x: 0, y: img.height }
-        ],
-        filter: 'original',
-        contrast: 1,
-        brightness: 1,
-        scanned: null
-      };
-      this.pages.push(page);
-      this.currentIndex = this.pages.length - 1;
-      this.appEl.setAttribute('data-state', 'idle');
-      this.closeAllPanels();
-      this.drawViewer();
-      if (isSample) this.showToast('נטענה תמונת דוגמה – גרור את הפינות למסמך');
-      this.renderPageManager();
-    },
-
-    getCurrentPage: function(){
-      return this.pages[this.currentIndex];
-    },
-
-    drawViewer: function(){
-      const page = this.getCurrentPage();
-      if (!page) return;
-      const c = this.canvas;
-      const ctx = this.ctx;
-      const w = c.width, h = c.height;
-      ctx.clearRect(0, 0, w, h);
-      ctx.fillStyle = '#0b0d12';
-      ctx.fillRect(0, 0, w, h);
-
-      const img = page.img;
-      const scale = Math.min(w / img.width, h / img.height);
-      const dispW = img.width * scale;
-      const dispH = img.height * scale;
-      const x = (w - dispW) / 2;
-      const y = (h - dispH) / 2;
-
-      this.scale = scale;
-      this.imgRect = { x, y, w: dispW, h: dispH };
-
-      ctx.drawImage(img, x, y, dispW, dispH);
-
-      // Draw corners
-      page.corners.forEach((corner, i) => {
-        const el = document.querySelector(`.corner[data-corner="${['tl','tr','br','bl'][i]}"]`);
-        const dx = x + corner.x * scale;
-        const dy = y + corner.y * scale;
-        el.style.left = dx + 'px';
-        el.style.top = dy + 'px';
-      });
-
-      // Draw corner order lines (optional visual aid)
-      ctx.strokeStyle = 'rgba(245,158,11,0.35)';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      const pts = page.corners.map(c => ({ x: x + c.x * scale, y: y + c.y * scale }));
-      ctx.moveTo(pts[0].x, pts[0].y);
-      ctx.lineTo(pts[1].x, pts[1].y);
-      ctx.lineTo(pts[2].x, pts[2].y);
-      ctx.lineTo(pts[3].x, pts[3].y);
-      ctx.closePath();
-      ctx.stroke();
-    },
-
-    displayToImage: function(dx, dy){
-      const page = this.getCurrentPage();
-      if (!page) return null;
-      const ix = (dx - this.imgRect.x) / this.scale;
-      const iy = (dy - this.imgRect.y) / this.scale;
-      return { x: Math.max(0, Math.min(page.img.width, ix)), y: Math.max(0, Math.min(page.img.height, iy)) };
-    },
-
-    // Corner interaction
-    onCornerTouchStart: function(e, corner){
-      e.preventDefault();
-      const touch = e.touches[0];
-      this.startDrag(corner, touch.clientX, touch.clientY, touch.identifier);
-    },
-    onCornerMouseStart: function(e, corner){
-      this.startDrag(corner, e.clientX, e.clientY, 'mouse');
-    },
-    startDrag: function(corner, clientX, clientY, id){
-      this.dragging = corner;
-      this.touchId = id;
-      const rect = this.viewer.getBoundingClientRect();
-      const dx = clientX - rect.left;
-      const dy = clientY - rect.top;
-      const img = this.displayToImage(dx, dy);
-      if (!img) return;
-      this.startCorner = { ...img };
-      this.startTouch = { x: dx, y: dy };
-      this.loupeActive = true;
-      this.updateLoupe(dx, dy);
-      this.loupeEl.style.display = 'block';
-      if (navigator.vibrate) navigator.vibrate(10);
-    },
-    onTouchMove: function(e){
-      if (!this.dragging) return;
-      if (this.touchId === 'mouse') {
-        e.preventDefault();
-        this.moveDrag(e.clientX, e.clientY);
-        return;
-      }
-      for (let i = 0; i < e.touches.length; i++) {
-        if (e.touches[i].identifier === this.touchId) {
-          e.preventDefault();
-          this.moveDrag(e.touches[i].clientX, e.touches[i].clientY);
-          return;
-        }
-      }
-    },
-    moveDrag: function(clientX, clientY){
-      const rect = this.viewer.getBoundingClientRect();
-      const dx = clientX - rect.left;
-      const dy = clientY - rect.top;
-      const img = this.displayToImage(dx, dy);
-      if (!img) return;
-      const page = this.getCurrentPage();
-      const idx = ['tl','tr','br','bl'].indexOf(this.dragging);
-      page.corners[idx] = img;
-      this.drawViewer();
-      this.updateLoupe(dx, dy);
-    },
-    updateLoupe: function(dx, dy){
-      this.loupeX = dx;
-      this.loupeY = dy;
-      const size = 150;
-      const zoom = 3;
-      const half = size / 2;
-      const lctx = this.loupeCtx;
-      lctx.save();
-      lctx.clearRect(0, 0, size, size);
-      // Draw magnified region from main canvas around dx,dy
-      const sourceX = dx - half / zoom;
-      const sourceY = dy - half / zoom;
-      lctx.drawImage(this.canvas, sourceX, sourceY, size / zoom, size / zoom, 0, 0, size, size);
-      // Crosshair at center
-      lctx.strokeStyle = '#f59e0b';
-      lctx.lineWidth = 2;
-      lctx.beginPath();
-      lctx.moveTo(half - 12, half); lctx.lineTo(half + 12, half);
-      lctx.moveTo(half, half - 12); lctx.lineTo(half, half + 12);
-      lctx.stroke();
-      lctx.restore();
-      this.loupeEl.style.left = dx + 'px';
-      this.loupeEl.style.top = (dy - size - 10) + 'px';
-    },
-    onTouchEnd: function(){
-      if (!this.dragging) return;
-      this.dragging = null;
-      this.touchId = null;
-      this.startCorner = null;
-      this.startTouch = null;
-      this.loupeActive = false;
-      this.loupeEl.style.display = 'none';
-    },
-
-    // Auto detect (simple: use full image bounds as fallback)
-    autoDetect: function(){
-      const page = this.getCurrentPage();
-      if (!page) return;
-      page.corners = [
-        { x: 0, y: 0 },
-        { x: page.img.width, y: 0 },
-        { x: page.img.width, y: page.img.height },
-        { x: 0, y: page.img.height }
-      ];
-      this.drawViewer();
-      this.showToast('זוהה מסמך בגבולות התמונה');
-    },
-
-    resetCorners: function(){
-      const page = this.getCurrentPage();
-      if (!page) return;
-      page.corners = [
-        { x: 0, y: 0 },
-        { x: page.img.width, y: 0 },
-        { x: page.img.width, y: page.img.height },
-        { x: 0, y: page.img.height }
-      ];
-      this.drawViewer();
-      this.showToast('הפינות אופסו');
-    },
-
-    // Perspective correction (homography)
-    scan: function(){
-      const page = this.getCurrentPage();
-      if (!page) return;
-      const src = page.corners;
-      // Compute output size preserving proportions
-      const dist = (a,b) => Math.hypot(a.x - b.x, a.y - b.y);
-      const outW = Math.max(dist(src[0], src[1]), dist(src[3], src[2]));
-      const outH = Math.max(dist(src[0], src[3]), dist(src[1], src[2]));
-      const maxDim = 1200;
-      const scale = Math.min(1, maxDim / Math.max(outW, outH));
-      const w = Math.round(outW * scale);
-      const h = Math.round(outH * scale);
-      if (w < 50 || h < 50) { this.showToast('לא ניתן ליישר את המסמך'); return; }
-
-      const canvas = this.warpPerspective(page.img, src, w, h);
-      const filtered = this.applyFilterToCanvas(canvas, page.filter, page.contrast, page.brightness);
-      page.scanned = filtered;
-      this.appEl.setAttribute('data-state', 'scanning');
-      this.drawScanned(filtered);
-      this.showToast('המסמך יושר ונשמר');
-    },
-
-    warpPerspective: function(img, srcCorners, outW, outH){
-      const dst = [
-        { x: 0, y: 0 },
-        { x: outW, y: 0 },
-        { x: outW, y: outH },
-        { x: 0, y: outH }
-      ];
-      // Solve homography from dst -> src (inverse mapping)
-      const h = this.solveHomography(dst, srcCorners);
-      const h11 = h[0], h12 = h[1], h13 = h[2];
-      const h21 = h[3], h22 = h[4], h23 = h[5];
-      const h31 = h[6], h32 = h[7];
-
-      const off = document.createElement('canvas');
-      off.width = img.width;
-      off.height = img.height;
-      const octx = off.getContext('2d', { alpha: false });
-      octx.drawImage(img, 0, 0);
-      const srcPixels = octx.getImageData(0, 0, img.width, img.height).data;
-
-      const canvas = document.createElement('canvas');
-      canvas.width = outW;
-      canvas.height = outH;
-      const ctx = canvas.getContext('2d', { alpha: false });
-      const dstPixels = ctx.createImageData(outW, outH);
-
-      const iw = img.width, ih = img.height;
-      for (let v = 0; v < outH; v++) {
-        const base = v * outW * 4;
-        for (let u = 0; u < outW; u++) {
-          const den = h31 * u + h32 * v + 1;
-          if (Math.abs(den) < 1e-6) continue;
-          const x = (h11 * u + h12 * v + h13) / den;
-          const y = (h21 * u + h22 * v + h23) / den;
-          if (x >= 0 && x <= iw - 1 && y >= 0 && y <= ih - 1) {
-            const idx = (v * outW + u) * 4;
-            this.bilinear(srcPixels, iw, ih, x, y, dstPixels, idx);
-          } else {
-            const idx = (v * outW + u) * 4;
-            dstPixels[idx] = 255; dstPixels[idx+1] = 255; dstPixels[idx+2] = 255; dstPixels[idx+3] = 255;
-          }
-        }
-      }
-      ctx.putImageData(dstPixels, 0, 0);
-      return canvas;
-    },
-
-    solveHomography: function(src, dst){
-      const A = [];
-      const b = [];
-      for (let i = 0; i < 4; i++) {
-        const x = src[i].x, y = src[i].y;
-        const u = dst[i].x, v = dst[i].y;
-        A.push([x, y, 1, 0, 0, 0, -u*x, -u*y]);
-        A.push([0, 0, 0, x, y, 1, -v*x, -v*y]);
-        b.push(u);
-        b.push(v);
-      }
-      const n = 8;
-      for (let i = 0; i < n; i++) A[i].push(b[i]);
-      for (let col = 0; col < n; col++) {
-        let maxRow = col;
-        for (let row = col + 1; row < n; row++) if (Math.abs(A[row][col]) > Math.abs(A[maxRow][col])) maxRow = row;
-        [A[col], A[maxRow]] = [A[maxRow], A[col]];
-        const piv = A[col][col];
-        if (Math.abs(piv) < 1e-10) continue;
-        for (let row = col + 1; row < n; row++) {
-          const factor = A[row][col] / piv;
-          for (let c = col; c <= n; c++) A[row][c] -= factor * A[col][c];
-        }
-      }
-      const x = new Array(n);
-      for (let i = n - 1; i >= 0; i--) {
-        let sum = A[i][n];
-        for (let j = i + 1; j < n; j++) sum -= A[i][j] * x[j];
-        x[i] = sum / A[i][i];
-      }
-      return x;
-    },
-
-    bilinear: function(pixels, w, h, x, y, dst, offset){
-      const x0 = Math.floor(x), y0 = Math.floor(y);
-      const x1 = Math.min(x0 + 1, w - 1), y1 = Math.min(y0 + 1, h - 1);
-      const dx = x - x0, dy = y - y0;
-      const w00 = (1 - dx) * (1 - dy);
-      const w10 = dx * (1 - dy);
-      const w01 = (1 - dx) * dy;
-      const w11 = dx * dy;
-      const idx00 = (y0 * w + x0) * 4;
-      const idx10 = (y0 * w + x1) * 4;
-      const idx01 = (y1 * w + x0) * 4;
-      const idx11 = (y1 * w + x1) * 4;
-      for (let c = 0; c < 4; c++) {
-        let val = pixels[idx00 + c] * w00 + pixels[idx10 + c] * w10 + pixels[idx01 + c] * w01 + pixels[idx11 + c] * w11;
-        dst[offset + c] = val;
-      }
-    },
-
-    applyFilterToCanvas: function(canvas, filter, contrast, brightness){
-      const ctx = canvas.getContext('2d', { alpha: false });
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const data = imgData.data;
-      for (let i = 0; i < data.length; i += 4) {
-        let r = data[i], g = data[i+1], b = data[i+2];
-        if (filter === 'bw') {
-          const gray = 0.299 * r + 0.587 * g + 0.114 * b;
-          r = g = b = gray;
-        } else if (filter === 'enhanced') {
-          const avg = (r + g + b) / 3;
-          r = avg + (r - avg) * 1.25;
-          g = avg + (g - avg) * 1.25;
-          b = avg + (b - avg) * 1.25;
-        }
-        // contrast & brightness
-        const c = contrast;
-        const br = (brightness - 1) * 60;
-        r = r * c + br;
-        g = g * c + br;
-        b = b * c + br;
-        data[i] = this.clamp(r);
-        data[i+1] = this.clamp(g);
-        data[i+2] = this.clamp(b);
-      }
-      ctx.putImageData(imgData, 0, 0);
-      return canvas;
-    },
-
-    clamp: function(v){ return Math.max(0, Math.min(255, v)); },
-
-    drawScanned: function(canvas){
-      const c = this.canvas;
-      const ctx = this.ctx;
-      const w = c.width, h = c.height;
-      ctx.clearRect(0, 0, w, h);
-      ctx.fillStyle = '#0b0d12';
-      ctx.fillRect(0, 0, w, h);
-      const scale = Math.min(w / canvas.width, h / canvas.height);
-      const dw = canvas.width * scale;
-      const dh = canvas.height * scale;
-      const dx = (w - dw) / 2;
-      const dy = (h - dh) / 2;
-      ctx.drawImage(canvas, dx, dy, dw, dh);
-      this.imgRect = { x: dx, y: dy, w: dw, h: dh };
-      this.scale = scale;
-      // Hide corners in scanning state
-      document.querySelectorAll('.corner').forEach(el => el.style.display = 'none');
-    },
-
-    renderPreview: function(){
-      const page = this.getCurrentPage();
-      if (!page || !page.scanned) return;
-      const ctx = page.scanned.getContext('2d', { alpha: false });
-      const imgData = ctx.getImageData(0, 0, page.scanned.width, page.scanned.height);
-      const filtered = this.applyFilterToCanvas(page.scanned, this.filter, this.contrast, this.brightness);
-      this.drawScanned(filtered);
-      // Update stored page settings
-      page.filter = this.filter;
-      page.contrast = this.contrast;
-      page.brightness = this.brightness;
-      page.scanned = filtered;
-    },
-
-    // Panels
-    closeAllPanels: function(){
-      ['panel-filters','page-manager','export-sheet'].forEach(id => {
-        document.getElementById(id).style.display = 'none';
-      });
-    },
-    closePanel: function(id){ document.getElementById(id).style.display = 'none'; },
-
-    // Multi-page
-    renderPageManager: function(){
-      const list = document.getElementById('page-list');
-      list.innerHTML = '';
-      this.pages.forEach((page, idx) => {
-        const item = document.createElement('div');
-        item.className = 'page-item';
-        item.dataset.pageId = page.id;
-        item.style.opacity = idx === this.currentIndex ? '1' : '0.7';
-        const thumb = document.createElement('img');
-        thumb.className = 'page-thumb';
-        thumb.src = page.scanned ? page.scanned.toDataURL('image/png') : page.img.src;
-        const info = document.createElement('div');
-        info.className = 'page-info';
-        info.textContent = `עמוד ${idx + 1}`;
-        const handle = document.createElement('div');
-        handle.className = 'drag-handle';
-        handle.textContent = '≡';
-        const del = document.createElement('button');
-        del.className = 'delete_btn';
-        del.textContent = 'מחק';
-        del.addEventListener('click', (e) => { e.stopPropagation(); this.deletePage(idx); });
-        item.addEventListener('click', () => { this.currentIndex = idx; this.appEl.setAttribute('data-state','idle'); this.closeAllPanels(); this.drawViewer(); this.renderPageManager(); });
-        item.appendChild(handle);
-        item.appendChild(thumb);
-        item.appendChild(info);
-        item.appendChild(del);
-        list.appendChild(item);
-      });
-    },
-
-    deletePage: function(idx){
-      if (this.pages.length <= 1) { this.showToast('לא ניתן למחוק את העמוד האחרון'); return; }
-      this.pages.splice(idx, 1);
-      if (this.currentIndex >= this.pages.length) this.currentIndex = this.pages.length - 1;
-      this.appEl.setAttribute('data-state','idle');
-      this.closeAllPanels();
-      this.drawViewer();
-      this.renderPageManager();
-      this.showToast('עמוד נמחק');
-    },
-
-    // Export
-    downloadSingle: function(){
-      const page = this.getCurrentPage();
-      if (!page || !page.scanned) { this.showToast('אין עמוד סרוק להורדה'); return; }
-      const link = document.createElement('a');
-      link.download = `עמוד_${this.currentIndex + 1}.png`;
-      link.href = page.scanned.toDataURL('image/png');
-      link.click();
-      this.closeAllPanels();
-    },
-    downloadAll: function(){
-      const scanned = this.pages.filter(p => p.scanned);
-      if (scanned.length === 0) { this.showToast('אין עמודים סרוקים להורדה'); return; }
-      const maxW = Math.max(...scanned.map(p => p.scanned.width));
-      let totalH = 0;
-      scanned.forEach(p => totalH += p.scanned.height + 20);
-      totalH -= 20;
-      const canvas = document.createElement('canvas');
-      canvas.width = maxW;
-      canvas.height = totalH;
-      const ctx = canvas.getContext('2d', { alpha: false });
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, maxW, totalH);
-      let y = 0;
-      scanned.forEach(p => {
-        ctx.drawImage(p.scanned, (maxW - p.scanned.width) / 2, y);
-        y += p.scanned.height + 20;
-      });
-      const link = document.createElement('a');
-      link.download = 'מסמך_מלא.png';
-      link.href = canvas.toDataURL('image/png');
-      link.click();
-      this.closeAllPanels();
-    },
-
-    // Toast
-    showToast: function(msg){
-      this.toastEl.textContent = msg;
-      this.toastEl.style.display = 'block';
-      setTimeout(() => { this.toastEl.style.display = 'none'; }, 3000);
-    },
-
-    // Page list drag reorder (simple)
-    onPageListTouchStart: function(e){
-      const target = e.target.closest('.page-item');
-      if (!target) return;
-      this.dragItem = target;
-      this.dragIndex = Array.from(target.parentNode.children).indexOf(target);
-      this.dragStartY = e.touches[0].clientY;
-      target.classList.add('dragging');
-    },
-    onPageListTouchMove: function(e){
-      if (!this.dragItem) return;
-      e.preventDefault();
-      const y = e.touches[0].clientY;
-      const dy = y - this.dragStartY;
-      this.dragItem.style.transform = `translateY(${dy}px)`;
-    },
-    onPageListTouchEnd: function(e){
-      if (!this.dragItem) return;
-      const list = document.getElementById('page-list');
-      const children = Array.from(list.children);
-      const endY = e.changedTouches[0].clientY;
-      const dy = endY - this.dragStartY;
-      let newIndex = this.dragIndex;
-      if (dy < -30 && newIndex > 0) newIndex--;
-      else if (dy > 30 && newIndex < children.length - 1) newIndex++;
-      if (newIndex !== this.dragIndex) {
-        const moved = this.pages.splice(this.dragIndex, 1)[0];
-        this.pages.splice(newIndex, 0, moved);
-        if (this.currentIndex === this.dragIndex) this.currentIndex = newIndex;
-        else if (this.currentIndex === newIndex) this.currentIndex = this.dragIndex;
-        else if (this.currentIndex > this.dragIndex && this.currentIndex <= newIndex) this.currentIndex--;
-        else if (this.currentIndex < this.dragIndex && this.currentIndex >= newIndex) this.currentIndex++;
-        this.renderPageManager();
-        this.drawViewer();
-      }
-      this.dragItem.style.transform = '';
-      this.dragItem.classList.remove('dragging');
-      this.dragItem = null;
-    }
-  };
-
-  APP.init();
-})();
-</script>
+  <script src="app.js"></script>
 </body>
 </html>
