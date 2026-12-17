@@ -30,7 +30,6 @@ const IDLE_TIMEOUT_MS = 60000;
 const MAX_CONTINUATIONS = 2;
 const MAX_TECH_DEBUG_ATTEMPTS = 3;
 const MAX_POST_REVIEW_DEBUG_ATTEMPTS = 2;
-const MAX_DISCUSSION_ROUNDS = 2;
 
 const FAST_NANO_MODEL = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
 const SUPER_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
@@ -43,14 +42,25 @@ const LUI_VISION_MODEL = SUPER_MODEL;
 const DAN_CODE_MODELS = [ULTRA_MODEL, SUPER_MODEL, ...FLASH_MODELS, FAST_NANO_MODEL];
 
 const INFRA_RULES = [
-  'TECHNICAL ENVIRONMENT CONSTRAINTS (runtime rules only — all design, aesthetic, color, typography, layout, library, and UX decisions are completely free):',
+  'TECHNICAL ENVIRONMENT CONSTRAINTS (runtime rules only — all visual style choices remain completely free):',
   '- Static site hosted on GitHub Pages under a subpath (e.g. /repo-name/). Use relative paths ONLY (href="style.css", src="app.js", src="./assets/...", fetch("./data.json")) — never leading "/".',
+  '- Never put raw unencoded <svg ...> markup inside an HTML src attribute — use inline <svg>, <canvas>, or properly encoded data:image/svg+xml;charset=utf-8,...',
   '- Core root files are "index.html", "style.css", and "app.js" (additional root .js/.json/.svg files are allowed when genuinely needed).',
-  '- Target mobile viewport is 390x844 portrait with zero horizontal overflow. When the app language is Hebrew, use dir="rtl" lang="he".',
+  '- Target mobile viewport is 390x844 portrait with zero horizontal overflow and no horizontally clipped visible buttons/controls.',
   '- Never use blocking browser dialogs (alert(), confirm(), prompt()).',
   '- On incremental updates, keep existing local ./assets/asset-* files intact unless asked to replace or remove them.',
   '- Optional pipeline capability: if you want the build pipeline to download a local real photo into ./assets/, you may reference src="photo://concise+english+keywords" (completely optional; ignore it when it does not fit).',
   '- Always output complete, working code without placeholders or truncation comments.'
+].join('\n');
+
+const CRAFT_STANDARDS = [
+  'SHIPPED MOBILE PRODUCT CRAFT STANDARDS (style, palette, light/dark mode, mood, and typography are 100% FREE — these are universal usability & polish bars, NOT a visual template):',
+  '- Spatial balance: Size the main workspace/canvas/content area to fill the 390x844 screen meaningfully; avoid giant empty/dead vertical voids above or below.',
+  '- Overlay & handle precision: When drawing draggable handles, crop corners, pins, or selections over an image/canvas, place them directly on the ACTUAL target object coordinates (never stranded on the outer container border). Connect corner handles with crisp lines and a subtle dimmed mask outside the selection, and add enough inner padding around the image frame so edge handles never clip against the 390px screen sides.',
+  '- Primary actions front and center: Place the user\'s most important actions (e.g., upload from gallery, camera capture, add/create, main CTA) directly on the main screen with crisp, single-line, typo-free labels — never bury primary actions inside a hidden menu. When both gallery upload and camera capture are requested on mobile, use TWO separate file inputs/buttons: gallery WITHOUT capture (`accept="image/*"`), and camera WITH `capture="environment"`.',
+  '- Polished demo/sample states: Any built-in sample scene or preview graphic must look deliberate and realistic (subtle shadow, proper layout, crisp readable details) — never a crude 5-line wireframe and never text overlapping drawn lines or shapes.',
+  '- Touch comfort & feedback: Give interactive targets comfortable tap areas (keep visual handles refined and clean rather than giant blobs that cover the target), and disable accidental page scroll during canvas drags (`touch-action: none`).',
+  '- Language fidelity: Every user-facing UI label, button, tooltip, and sample text inside the app MUST match the target app language specified in the prompt (never leak Hebrew team-chat language into an English app, or vice versa).'
 ].join('\n');
 
 const issueText = title + '\n' + body;
@@ -67,6 +77,43 @@ const explicitDataRequest = !explicitlyNoData && /\b(data\.json|quiz\s+bank|flas
 const regexExpectsJoystick = /\b(joystick|thumbstick|virtual\s*stick)\b|ג'ויסטיק|גויסטיק/i.test(issueText);
 
 const workLog = [];
+let summaryFinalized = false;
+
+function shortModelName(modelId) {
+  return String(modelId || 'unknown').split('/').pop();
+}
+
+function buildModelMeta(res) {
+  return {
+    model: res?.model || 'unknown',
+    primaryModel: res?.primaryModel || res?.model || 'unknown',
+    usedThinking: Boolean(res?.usedThinking),
+    usedEffort: res?.usedEffort || (res?.usedThinking ? 'medium' : 'none'),
+    fallbackEvents: Array.isArray(res?.fallbackEvents) ? res.fallbackEvents : []
+  };
+}
+
+function formatModelBadge(meta) {
+  if (!meta || !meta.model) return '`unknown`';
+  const chosen = shortModelName(meta.model);
+  const thinkLabel = meta.usedThinking ? 'think:' + meta.usedEffort : 'no-think';
+  const events = Array.isArray(meta.fallbackEvents) ? meta.fallbackEvents : [];
+  if (events.length === 0) {
+    return '`' + chosen + '` (' + thinkLabel + ')';
+  }
+  const failedSummary = [...new Set(events.map(e => shortModelName(e.model) + ' [' + e.reason + ']'))];
+  const switchedModel = meta.primaryModel && meta.primaryModel !== meta.model;
+  const tag = switchedModel ? '⚠️ fallback' : '⚠️ retry';
+  return '`' + chosen + '` (' + thinkLabel + ') · *' + tag + ' אחרי: ' + failedSummary.slice(0, 3).join('; ') + '*';
+}
+
+function formatDanModelsSummary(results) {
+  const active = results.filter(r => r.modelMeta);
+  if (active.length === 0) return '`unknown`';
+  const uniqueBadges = [...new Set(active.map(r => formatModelBadge(r.modelMeta)))];
+  if (uniqueBadges.length === 1) return uniqueBadges[0];
+  return active.map(r => '`' + r.fileName + '`: ' + formatModelBadge(r.modelMeta)).join(' | ');
+}
 
 function translateErrorToHebrew(rawMsg) {
   const dupMatch = rawMsg.match(/Identifier\s+'([^']+)'\s+has\s+already\s+been\s+declared/i);
@@ -82,6 +129,10 @@ function translateErrorToHebrew(rawMsg) {
   }
   if (/locator\.click|locator\.evaluate|Timeout/i.test(rawMsg)) {
     return 'לחיצה על כפתור בבדיקת הדפדפן התעכבה בזמן רינדור או גלילה של הממשק.';
+  }
+  if (/Clipped Button Bug/i.test(rawMsg)) {
+    const detail = rawMsg.replace(/^Clipped Button Bug\s*\([^)]*\):\s*/i, '');
+    return 'כפתור או פקד אינטראקטיבי נחתך לרוחב ב־390px: ' + detail;
   }
   if (/Horizontal overflow/i.test(rawMsg)) {
     return 'זוהתה חריגה לרוחב (גלילה אופקית) במסך מובייל ברוחב 390px.';
@@ -101,14 +152,37 @@ function translateErrorToHebrew(rawMsg) {
   return 'תקלה טכנית בבדיקות: ' + rawMsg.slice(0, 160);
 }
 
-function writeWorkSummary(finalSuccess) {
+function buildMarkdownSummary(statusLine) {
   const issueTag = issueNumber ? ' #' + issueNumber : '';
   const header = '### 🤖 יומן צוות אוטומטי (הבוס · לואי · דן) — ' + (title || 'עדכון אפליקציה') + issueTag + '\n\n';
-  const statusLine = finalSuccess
-    ? '**סטטוס סופי:** ✅ התהליך הסתיים בהצלחה — הבדיקות הטכניות, הביקורת הוויזואלית ואישור הצוות עברו!\n\n'
-    : '**סטטוס סופי:** ❌ הבנייה נכשלה לאחר מיצוי ניסיונות הדיבאג.\n\n';
   const bullets = workLog.map(item => '- ' + item).join('\n');
-  const markdown = header + statusLine + bullets + '\n';
+  return header + statusLine + '\n\n' + bullets + '\n';
+}
+
+function saveProgressLog() {
+  if (summaryFinalized) return;
+  try {
+    const md = buildMarkdownSummary('**סטטוס ביניים:** ⏳ הריצה עדיין בתהליך...');
+    fs.writeFileSync('build-log.md', md, 'utf8');
+  } catch (_) {}
+}
+
+function logEvent(line) {
+  workLog.push(line);
+  saveProgressLog();
+}
+
+function writeWorkSummary(finalSuccess, cancelled = false) {
+  if (summaryFinalized) return;
+  summaryFinalized = true;
+
+  const statusLine = cancelled
+    ? '**סטטוס סופי:** ⚠️ הריצה נעצרה באמצע (חריגת זמן או ביטול ידני) — להלן כל מה שהושלם עד רגע העצירה.'
+    : finalSuccess
+      ? '**סטטוס סופי:** ✅ התהליך הסתיים בהצלחה — הבדיקות הטכניות, הביקורת המרוכזת ואישור הצוות עברו!'
+      : '**סטטוס סופי:** ❌ הבנייה נכשלה לאחר מיצוי ניסיונות הדיבאג.';
+
+  const markdown = buildMarkdownSummary(statusLine);
 
   try {
     fs.writeFileSync('build-log.md', markdown, 'utf8');
@@ -120,6 +194,18 @@ function writeWorkSummary(finalSuccess) {
     } catch (_) {}
   }
 }
+
+process.on('SIGTERM', () => {
+  workLog.push('**עצירה:** התהליך קיבל SIGTERM (כנראה timeout או ביטול ידני ב-GitHub Actions).');
+  writeWorkSummary(false, true);
+  process.exit(143);
+});
+
+process.on('SIGINT', () => {
+  workLog.push('**עצירה:** התהליך קיבל SIGINT.');
+  writeWorkSummary(false, true);
+  process.exit(130);
+});
 
 function isAllowedFile(fileName) {
   if (!fileName || BLOCKED_ROOT_FILES.has(fileName.toLowerCase())) return false;
@@ -429,9 +515,8 @@ function safeSanitizeJsForWrite(rawCode, fileName) {
 
 function mergeContinuation(prev, next) {
   if (!next) return prev;
-  let cleanedNext = stripThinkTags(next);
+  const cleanedNext = stripThinkTags(next);
   if (!cleanedNext) return prev;
-
   if (!prev.trim()) return cleanedNext;
 
   const maxCheck = Math.min(prev.length, cleanedNext.length, 500);
@@ -558,6 +643,8 @@ async function callModelWithAutoContinue(promptOrMessages, modelsOrder, {
   const baseMessages = typeof promptOrMessages === 'string'
     ? [{ role: 'user', content: promptOrMessages }]
     : promptOrMessages;
+  const primaryModel = modelsOrder[0] || 'unknown';
+  const fallbackEvents = [];
 
   for (const model of modelsOrder) {
     const isNvidia = model.startsWith('nvidia/');
@@ -571,7 +658,7 @@ async function callModelWithAutoContinue(promptOrMessages, modelsOrder, {
 
     for (let planIdx = 0; planIdx < attemptsPlan.length; planIdx++) {
       const cfg = attemptsPlan[planIdx];
-      const retryNote = planIdx > 0 ? ' (exhausted-thinking retry #' + planIdx + ')' : '';
+      const retryNote = planIdx > 0 ? ' (retry #' + planIdx + ')' : '';
       console.log('\n🚀 ' + prefix + 'Trying ' + model + ' [thinking=' + cfg.enableThinking + ', effort=' + cfg.reasoningEffort + ']' + retryNote);
 
       try {
@@ -585,11 +672,14 @@ async function callModelWithAutoContinue(promptOrMessages, modelsOrder, {
 
         const exhaustedThinking = !turn.visibleContent && (turn.reasoningChars > 0 || turn.unclosedThink || turn.finishReason === 'length');
         if (exhaustedThinking) {
-          console.log('🟡 ' + prefix + 'Model ' + model + ' exhausted tokens in thinking (finish=' + turn.finishReason + ', reasoningChars=' + turn.reasoningChars + ')');
+          const reason = 'exhausted thinking (finish=' + turn.finishReason + ', reasoningChars=' + turn.reasoningChars + ')';
+          fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason });
+          console.log('🟡 ' + prefix + 'Model ' + model + ' ' + reason);
           continue;
         }
 
         if (!turn.visibleContent) {
+          fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason: 'empty content' });
           console.log('🟡 ' + prefix + 'Model ' + model + ' returned empty content, moving on...');
           break;
         }
@@ -638,20 +728,38 @@ async function callModelWithAutoContinue(promptOrMessages, modelsOrder, {
           }
         }
 
+        if (fallbackEvents.length > 0) {
+          console.log('ℹ️ ' + prefix + 'Succeeded on ' + model + ' (thinking=' + cfg.enableThinking + ', effort=' + cfg.reasoningEffort + ') after ' + fallbackEvents.length + ' failed/retried attempt(s).');
+        }
+
         return {
           text: accumulated,
           model,
+          primaryModel,
+          usedThinking: cfg.enableThinking,
+          usedEffort: cfg.reasoningEffort,
+          fallbackEvents,
           finishReason: lastFinishReason,
           continuationsUsed
         };
       } catch (err) {
+        const isHttpParamError = /HTTP (400|422)/i.test(err.message);
+        fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason: err.message });
         console.log('🔴 ' + prefix + 'Model ' + model + ' failed: ' + err.message);
+        if (cfg.enableThinking && isHttpParamError) {
+          const nonThinkingIdx = attemptsPlan.findIndex((a, idx) => idx > planIdx && !a.enableThinking);
+          if (nonThinkingIdx !== -1) {
+            console.log('🟡 ' + prefix + 'Model rejected thinking params (' + err.message + '), retrying ' + model + ' with thinking=false...');
+            planIdx = nonThinkingIdx - 1;
+            continue;
+          }
+        }
         break;
       }
     }
   }
 
-  throw new Error(prefix + 'No working model produced output.');
+  throw new Error(prefix + 'No working model produced output. Attempts: ' + fallbackEvents.map(e => shortModelName(e.model) + '=' + e.reason).join(', '));
 }
 
 function extractFilesFromOutput(rawText) {
@@ -717,6 +825,46 @@ function extractFilesFromOutput(rawText) {
   throw new Error('Could not extract files (len=' + cleaned.length + '). Preview: ' + cleaned.slice(0, 150).replace(/\n/g, ' '));
 }
 
+function extractDecisionsAndFiles(rawText) {
+  const cleaned = stripThinkTags(rawText);
+  let decisions = null;
+  let withoutDecisions = cleaned;
+
+  const decisionsMatch = cleaned.match(/<decisions>\s*([\s\S]*?)\s*<\/decisions>/i);
+  if (decisionsMatch) {
+    decisions = extractBalancedJson(decisionsMatch[1]);
+    withoutDecisions = cleaned.replace(decisionsMatch[0], '').trim();
+  } else if (/<decisions>/i.test(cleaned)) {
+    const startIdx = cleaned.search(/<decisions>/i);
+    const afterStart = cleaned.slice(startIdx + '<decisions>'.length);
+    const nextFileIdx = afterStart.search(/<file\s+path=/i);
+    const jsonSlice = nextFileIdx !== -1 ? afterStart.slice(0, nextFileIdx) : afterStart;
+    decisions = extractBalancedJson(jsonSlice);
+    withoutDecisions = (cleaned.slice(0, startIdx) + (nextFileIdx !== -1 ? afterStart.slice(nextFileIdx) : '')).trim();
+  } else {
+    const strippedFiles = cleaned
+      .replace(/<file\s+path=["'][^"']+["']\s*>[\s\S]*?<\/file>/gi, '')
+      .replace(/<file\s+path=["'][^"']+["']\s*>[\s\S]*$/gi, '')
+      .trim();
+    const maybeJson = extractBalancedJson(strippedFiles);
+    if (maybeJson && (Array.isArray(maybeJson.itemDecisions) || typeof maybeJson.reply === 'string')) {
+      decisions = maybeJson;
+      withoutDecisions = cleaned.replace(strippedFiles, '').trim();
+    }
+  }
+
+  let files = {};
+  if (/<file\s+path=|```(?:html|css|javascript|js|svg)\b/i.test(withoutDecisions)) {
+    try {
+      files = extractFilesFromOutput(withoutDecisions);
+    } catch (_) {
+      files = {};
+    }
+  }
+
+  return { decisions, files };
+}
+
 function extractSingleFileContent(rawText, targetFile) {
   const cleaned = stripThinkTags(rawText);
   if (/^`?NO_CHANGES`?$/i.test(cleaned.trim())) {
@@ -769,11 +917,11 @@ function extractSingleFileContent(rawText, targetFile) {
 
 async function downloadTopicPhoto(rawQuery, relativeTargetPath) {
   const cleanQuery = decodeURIComponent(rawQuery.replace(/\+/g, ' ')).trim();
-  const headers = { 'User-Agent': 'AppBuilderAgent/1.0 ([https://github.com](https://github.com))' };
+  const headers = { 'User-Agent': 'AppBuilderAgent/1.0 (https://github.com)' };
   const fullTargetPath = path.resolve(ROOT_DIR, relativeTargetPath);
 
   try {
-    const apiUrl = '[https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=](https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=)' +
+    const apiUrl = 'https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=' +
       encodeURIComponent(cleanQuery + ' filetype:bitmap') +
       '&gsrnamespace=6&gsrlimit=6&prop=imageinfo&iiprop=url&iiurlwidth=640&format=json';
     const res = await fetch(apiUrl, { headers });
@@ -804,7 +952,7 @@ async function downloadTopicPhoto(rawQuery, relativeTargetPath) {
   }
 
   try {
-    const fallbackUrl = '[https://picsum.photos/seed/](https://picsum.photos/seed/)' + encodeURIComponent(cleanQuery) + '/640/360';
+    const fallbackUrl = 'https://picsum.photos/seed/' + encodeURIComponent(cleanQuery) + '/640/360';
     const fbRes = await fetch(fallbackUrl);
     if (fbRes.ok) {
       const buf = Buffer.from(await fbRes.arrayBuffer());
@@ -940,9 +1088,26 @@ async function runBossBrief() {
   const initialRepoFiles = isScratchByRegex ? {} : getRepoFiles();
   const existingImages = isScratchByRegex ? [] : getRepoImageAssets();
 
+  let existingHtmlLang = '';
+  if (hasExistingCore && !isScratchByRegex) {
+    try {
+      const htmlHead = fs.readFileSync('index.html', 'utf8').slice(0, 500);
+      const langM = htmlHead.match(/<html[^>]*\blang=["']([a-zA-Z-]+)["']/i);
+      if (langM) existingHtmlLang = langM[1].toLowerCase();
+    } catch (_) {}
+  }
+
+  const rawIntentText = isFollowUpCommand ? cleanFollowUpCmd : (title + '\n' + body);
+  const issueHasHebrew = /[\u0590-\u05FF]/.test(rawIntentText);
+  const defaultLang = (!isScratchByRegex && existingHtmlLang.startsWith('he'))
+    ? 'he'
+    : (!isScratchByRegex && existingHtmlLang.startsWith('en'))
+      ? 'en'
+      : (issueHasHebrew ? 'he' : 'en');
+
   const prompt = [
     'You are "הבוס" (The Boss), a sharp product lead who turns natural, informal GitHub issues into clear product briefs for two teammates:',
-    '- Lui (lui): UI/UX designer who has total creative freedom over how the app looks and feels.',
+    '- Lui (lui): UI/UX designer who has total creative freedom over aesthetic style while upholding shipped-app craft standards.',
     '- Dan (dan): Software engineer who writes the actual files one by one based on your brief and Lui\'s design contract.',
     '',
     'Issue Title: ' + title,
@@ -950,16 +1115,19 @@ async function runBossBrief() {
     body,
     '',
     'Mode hint: ' + (isFollowUpCommand ? 'Incremental follow-up update/fix on existing app' : (isScratchByRegex ? 'Clean-slate build from scratch' : (hasExistingCore ? 'Existing repo present' : 'New app from scratch'))),
+    'Detected app UI language hint: ' + (defaultLang === 'he' ? 'Hebrew ("he")' : 'English ("en")'),
     'Existing repository files:',
     formatFilesContext(initialRepoFiles, explicitDataRequest),
     existingImages.length > 0 ? '\nExisting local images: ' + existingImages.join(', ') : '',
     '',
     'Think freely like a real product owner. Do NOT micromanage colors, fonts, or CSS aesthetics — leave all visual decisions to Lui.',
     'If the issue is short or casual, infer smart, cohesive product requirements that actually make the app feel complete and delightful.',
+    'Note: team communication fields ("summary", "messageToTeam") should be in Hebrew, while "appLanguage" reflects the language the generated APP UI itself should use.',
     'Output ONLY a valid JSON object (no commentary outside JSON):',
     '{',
     '  "summary": "Short Hebrew summary of what we are building or changing",',
     '  "userGoal": "Clear explanation of the true user intent and core experience",',
+    '  "appLanguage": "' + defaultLang + '",',
     '  "requirements": ["Concrete product/functional requirement 1", "..."],',
     '  "preserveExisting": ["On updates: things NOT to break or remove. Empty array on scratch builds"],',
     '  "isScratch": false,',
@@ -972,17 +1140,22 @@ async function runBossBrief() {
   ].join('\n');
 
   console.log('\n👔 [Boss] Thinking and writing product brief...');
-  const { text, model } = await callModelWithAutoContinue(prompt, BOSS_MODELS, {
+  const res = await callModelWithAutoContinue(prompt, BOSS_MODELS, {
     maxTokens: 16384,
     enableThinking: true,
     reasoningEffort: 'medium',
     tag: 'Boss-Brief'
   });
 
-  const parsed = extractBalancedJson(text) || {};
+  const parsed = extractBalancedJson(res.text) || {};
   const isScratch = isScratchByRegex || !hasExistingCore || (!isFollowUpCommand && Boolean(parsed.isScratch));
   const shouldModifyData = !explicitlyNoData && (explicitDataRequest || Boolean(parsed.needsDataJson));
   const expectsJoystick = regexExpectsJoystick || Boolean(parsed.expectsJoystick);
+
+  const rawLang = String(parsed.appLanguage || '').toLowerCase();
+  const appLanguage = rawLang.startsWith('he') ? 'he' : rawLang.startsWith('en') ? 'en' : defaultLang;
+  const appDir = appLanguage === 'he' ? 'rtl' : 'ltr';
+  const appLanguageName = appLanguage === 'he' ? 'Hebrew' : 'English';
 
   let filesToWrite = Array.isArray(parsed.filesToWrite)
     ? parsed.filesToWrite.map(normalizeFileName).filter(f => CORE_FILES.has(f))
@@ -1003,9 +1176,13 @@ async function runBossBrief() {
         .filter(f => isAllowedFile(f) && !CORE_FILES.has(f) && f !== 'data.json')
     : [];
 
+  const modelMeta = buildModelMeta(res);
   const brief = {
     summary: parsed.summary || title || 'בניית אפליקציה לפי ה-Issue',
     userGoal: parsed.userGoal || (title + '\n' + (cleanFollowUpCmd || body)).trim(),
+    appLanguage,
+    appDir,
+    appLanguageName,
     requirements: Array.isArray(parsed.requirements) && parsed.requirements.length > 0
       ? parsed.requirements
       : [title || 'Implement the requested app completely'],
@@ -1015,8 +1192,8 @@ async function runBossBrief() {
     filesToWrite,
     extraFiles,
     expectsJoystick,
-    messageToTeam: parsed.messageToTeam || 'בואו ניגש לעבודה — לואי מתכנן את החוויה והעיצוב, דן מממש בקוד, ואז נבדוק ונאשר ביחד.',
-    model
+    messageToTeam: parsed.messageToTeam || 'בואו ניגש לעבודה — לואי מתכנן את החוויה והעיצוב, דן מממש בקוד, ואז נבדוק ונאשר בצורה מרוכזת.',
+    modelMeta
   };
 
   if (brief.isScratch && fs.existsSync('data.json') && !brief.shouldModifyData) {
@@ -1024,8 +1201,8 @@ async function runBossBrief() {
     console.log('🧹 Scratch build: reset legacy data.json to {}');
   }
 
-  console.log('👔 [Boss] Brief ready | scratch=' + brief.isScratch + ' | data.json=' + brief.shouldModifyData + ' | files=[' + brief.filesToWrite.join(', ') + ']');
-  workLog.push('**👔 הבוס (`' + model.split('/').pop() + '`):** ' + brief.messageToTeam + ' — *סיכום משימה:* ' + brief.summary + (brief.isScratch ? ' (בנייה מאפס)' : ' (עדכון אינקרמנטלי)'));
+  console.log('👔 [Boss] Brief ready | lang=' + appLanguage + ' | scratch=' + brief.isScratch + ' | data.json=' + brief.shouldModifyData + ' | files=[' + brief.filesToWrite.join(', ') + ']');
+  logEvent('**👔 הבוס (' + formatModelBadge(modelMeta) + '):** ' + brief.messageToTeam + ' — *סיכום משימה:* ' + brief.summary + (brief.isScratch ? ' (בנייה מאפס' : ' (עדכון אינקרמנטלי') + ', שפת ממשק: `' + appLanguage + '`)');
   return brief;
 }
 
@@ -1038,11 +1215,14 @@ async function runLuiDesignContract(bossBrief) {
 
   const prompt = [
     'You are "לואי" (lui), a world-class UI/UX designer and creative director.',
-    'You have COMPLETE creative freedom. There is NO forced theme, palette, font, or layout template — invent the exact visual language, mood, typography, spacing, motion, and UX flow that makes THIS app genuinely memorable and easy to use on mobile (390x844).',
+    'You have COMPLETE creative freedom over aesthetic style — NO forced theme, palette, font, or light/dark mode. Invent the exact visual language that fits THIS app.',
+    'However, freedom of style is NOT an excuse for vague specs or wireframe quality. Your handoff to Dan MUST be concrete, spatially exact, and meet shipped mobile app craft standards on 390x844.',
     '',
     'Original Issue Title: ' + title,
     'Original Issue Body:',
     body,
+    '',
+    'APP UI LANGUAGE: ' + bossBrief.appLanguageName + ' (`lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '"`). Specify all in-app UI button/label text in ' + bossBrief.appLanguageName + '. (Team notes like "concept" and "messageToDan" stay in Hebrew.)',
     '',
     'Boss Product Brief:',
     JSON.stringify({
@@ -1059,13 +1239,20 @@ async function runLuiDesignContract(bossBrief) {
     '',
     INFRA_RULES,
     '',
-    'Your job: think through the UI/UX deeply and write a clear, actionable contract for Dan (the developer) PLUS a testable checklist that YOU will personally verify later by inspecting both Dan\'s code and the real Playwright mobile screenshot (preview.png).',
+    CRAFT_STANDARDS,
+    '',
+    'In "contractForDan", DO NOT write vague mood prose alone. Explicitly specify:',
+    '- Vertical screen budget for 390x844 (header, main workspace/canvas height, control bars) so there are no giant empty voids.',
+    '- Exact primary actions placed directly on the main screen (never buried in menus).',
+    '- For any interactive overlays/handles/markers: pixel dimensions, inner padding so nothing clips on the edges, connecting outlines/masks, and exact alignment onto the target object.',
+    '- For any built-in sample/demo view: realistic visual details and exact placement so no text collides with drawn lines.',
+    '',
     'Output ONLY a valid JSON object (no commentary outside JSON):',
     '{',
     '  "concept": "Short Hebrew explanation of your creative direction and why it fits this app",',
     '  "visualDirection": "Specific palette, mood, typography, surface hierarchy, iconography/imagery choices you decided on",',
-    '  "layoutAndFlows": "Screen-by-screen mobile layout, navigation, states, interactions, and motion details",',
-    '  "contractForDan": "Concrete implementation handoff for Dan covering DOM structure, IDs/classes/states, responsive behavior, empty/loading/error states, and interaction polish",',
+    '  "layoutAndFlows": "Screen-by-screen mobile layout, vertical proportions, navigation, states, interactions, and motion details",',
+    '  "contractForDan": "Concrete engineering & pixel-level UI handoff for Dan covering DOM structure, exact visible primary buttons, IDs/classes/states, padding/alignment/overlays, demo rendering details, and empty/loading/error states",',
     '  "designChecklist": [',
     '    { "id": "C1", "item": "Concrete, verifiable UI/UX requirement", "severity": "BLOCKER" },',
     '    { "id": "C2", "item": "Nice-to-have detail", "severity": "POLISH" }',
@@ -1073,18 +1260,19 @@ async function runLuiDesignContract(bossBrief) {
     '  "messageToDan": "Natural 1-2 sentence handoff note in Hebrew to Dan"',
     '}',
     '',
-    'Keep designChecklist focused (5 to 10 concrete items). Mark truly important UX/visual/functional items as "BLOCKER" and minor refinements as "POLISH".'
+    'Keep designChecklist focused (6 to 10 concrete items). Mark truly important UX/visual/functional items as "BLOCKER" and minor refinements as "POLISH".'
   ].join('\n');
 
-  console.log('\n🎨 [Lui] Designing UI/UX concept and contract for Dan...');
-  const { text, model } = await callModelWithAutoContinue(prompt, LUI_DESIGN_MODELS, {
+  console.log('\n🎨 [Lui] Designing UI/UX concept and concrete contract for Dan...');
+  const res = await callModelWithAutoContinue(prompt, LUI_DESIGN_MODELS, {
     maxTokens: 16384,
     enableThinking: true,
     reasoningEffort: 'medium',
     tag: 'Lui-Design'
   });
 
-  const parsed = extractBalancedJson(text);
+  const modelMeta = buildModelMeta(res);
+  const parsed = extractBalancedJson(res.text);
   let design;
   if (parsed) {
     const checklist = Array.isArray(parsed.designChecklist)
@@ -1103,24 +1291,24 @@ async function runLuiDesignContract(bossBrief) {
       designChecklist: checklist.length > 0
         ? checklist
         : bossBrief.requirements.map((r, i) => ({ id: 'C' + (i + 1), item: r, severity: 'BLOCKER' })),
-      messageToDan: parsed.messageToDan || 'הכנתי עבורך חוזה עיצוב וצ\'קליסט מסודר — שים לב במיוחד לחוויה במובייל.',
-      model
+      messageToDan: parsed.messageToDan || 'הכנתי עבורך חוזה עיצוב וצ\'קליסט מפורט — שים לב לאיזון המסך, פעולות ראשיות גלויות ויישור מדויק במובייל.',
+      modelMeta
     };
   } else {
     design = {
       concept: 'חוזה עיצוב חופשי שנבנה על ידי לואי',
       visualDirection: '',
       layoutAndFlows: '',
-      contractForDan: stripThinkTags(text),
+      contractForDan: stripThinkTags(res.text),
       designChecklist: bossBrief.requirements.map((r, i) => ({ id: 'C' + (i + 1), item: r, severity: 'BLOCKER' })),
       messageToDan: 'העברתי לדן את כיוון העיצוב והזרימה המבוקשת.',
-      model
+      modelMeta
     };
   }
 
   const blockerCount = design.designChecklist.filter(c => c.severity === 'BLOCKER').length;
   console.log('🎨 [Lui] Contract ready | checklist=' + design.designChecklist.length + ' items (' + blockerCount + ' BLOCKER)');
-  workLog.push('**🎨 לואי (`' + model.split('/').pop() + '`):** ' + design.messageToDan + ' — *כיוון עיצובי:* ' + design.concept + ' (' + design.designChecklist.length + ' סעיפי בדיקה, מתוכם ' + blockerCount + ' מהותיים).');
+  logEvent('**🎨 לואי (' + formatModelBadge(modelMeta) + '):** ' + design.messageToDan + ' — *כיוון עיצובי:* ' + design.concept + ' (' + design.designChecklist.length + ' סעיפי בדיקה, מתוכם ' + blockerCount + ' מהותיים).');
   return design;
 }
 
@@ -1177,6 +1365,8 @@ async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reaso
     'Original Issue Body:',
     body,
     '',
+    'APP UI LANGUAGE: ' + bossBrief.appLanguageName + ' (`<html lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '">`). All visible UI strings inside the app MUST be in ' + bossBrief.appLanguageName + ' even if team contract notes are in Hebrew.',
+    '',
     'Boss Product Brief:',
     JSON.stringify({
       summary: bossBrief.summary,
@@ -1192,7 +1382,7 @@ async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reaso
     'Contract for Dan:',
     luiDesign.contractForDan,
     '',
-    'Lui\'s Verification Checklist (Lui will inspect BOTH your code and the real 390x844 mobile screenshot against this):',
+    'Lui\'s Verification Checklist (Lui will strictly inspect BOTH your code and the real 390x844 mobile screenshot against this and shipped-product craft standards):',
     checklistText,
     extraContext ? '\nSPECIFIC INSTRUCTIONS FOR THIS UPDATE:\n' + extraContext : '',
     '',
@@ -1201,6 +1391,8 @@ async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reaso
     existingImages.length > 0 ? '\nExisting local images: ' + existingImages.join(', ') : '',
     '',
     INFRA_RULES,
+    '',
+    CRAFT_STANDARDS,
     '',
     'STRICT OUTPUT RULE:',
     '- Output ONLY the complete content of "' + fileName + '" wrapped like this:',
@@ -1224,10 +1416,11 @@ async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reaso
     maxContinuations: MAX_CONTINUATIONS
   });
 
+  const modelMeta = buildModelMeta(result);
   const extracted = extractSingleFileContent(result.text, fileName);
   if (extracted.noChanges) {
     console.log('⏭️ [Dan] No changes needed for "' + fileName + '"');
-    return { fileName, wrote: false, noChanges: true, truncated: false, continuationsUsed: result.continuationsUsed, model: result.model };
+    return { fileName, wrote: false, noChanges: true, truncated: false, continuationsUsed: result.continuationsUsed, modelMeta };
   }
 
   let content = extracted.content;
@@ -1262,7 +1455,7 @@ async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reaso
     noChanges: false,
     truncated,
     continuationsUsed: result.continuationsUsed,
-    model: result.model
+    modelMeta
   };
 }
 
@@ -1284,7 +1477,7 @@ function summarizeDanWrites(results) {
   const extras = [];
   if (contTotal > 0) extras.push('בוצעו ' + contTotal + ' המשכי auto-continue');
   if (truncFiles.length > 0) extras.push('קטיעה שזוהתה ב-' + truncFiles.map(f => '`' + f + '`').join(', '));
-  return { fileList, extras, truncFiles };
+  return { fileList, extras, truncFiles, modelsSummary: formatDanModelsSummary(results) };
 }
 
 // =========================
@@ -1488,9 +1681,78 @@ async function verifyTechnical(expectsJoystick) {
     }
 
     const checkLayoutAndErrors = async (contextLabel) => {
-      const hasOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 2);
-      if (hasOverflow) throw new Error('Mobile layout bug (' + contextLabel + '): Horizontal overflow on 390px screen.');
-      if (errors.length > 0) throw new Error('Runtime errors (' + contextLabel + '): ' + errors.join(' | '));
+      const layoutIssues = await page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const hasOverflow = document.documentElement.scrollWidth > vw + 2;
+        const clipped = [];
+        const candidates = [...document.querySelectorAll('button, [role="button"], a[href], input:not([type="file"]):not([type="hidden"]), select')];
+
+        for (const el of candidates) {
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) <= 0.05) continue;
+          if (style.pointerEvents === 'none') continue;
+          if (style.clip === 'rect(0px, 0px, 0px, 0px)' || style.clipPath === 'inset(50%)') continue;
+
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 12 || rect.height <= 12) continue;
+          if (rect.bottom <= 2 || rect.top >= vh - 2) continue;
+
+          let skipElement = false;
+          let clipReason = null;
+
+          if (style.position !== 'fixed') {
+            let parent = el.parentElement;
+            while (parent && parent !== document.body && parent !== document.documentElement) {
+              const pStyle = window.getComputedStyle(parent);
+              const ox = pStyle.overflowX;
+              if (ox === 'auto' || ox === 'scroll') {
+                skipElement = true;
+                break;
+              }
+              if (ox === 'hidden' || ox === 'clip') {
+                const pRect = parent.getBoundingClientRect();
+                const intersectsParent = rect.right > pRect.left + 2 && rect.left < pRect.right - 2;
+                if (!intersectsParent) {
+                  skipElement = true;
+                  break;
+                }
+                if (rect.left < pRect.left - 3 || rect.right > pRect.right + 3) {
+                  clipReason = 'clipped by container (' + Math.round(rect.left) + '..' + Math.round(rect.right) + ' inside ' + Math.round(pRect.left) + '..' + Math.round(pRect.right) + ')';
+                  break;
+                }
+              }
+              parent = parent.parentElement;
+            }
+          }
+          if (skipElement) continue;
+
+          const partiallyVisible = rect.right > 2 && rect.left < vw - 2;
+          if (!clipReason && partiallyVisible && (rect.left < -3 || rect.right > vw + 3)) {
+            clipReason = 'clipped by ' + vw + 'px viewport (left=' + Math.round(rect.left) + ', right=' + Math.round(rect.right) + ')';
+          }
+
+          if (clipReason) {
+            const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.id || el.tagName)
+              .trim()
+              .replace(/\s+/g, ' ')
+              .slice(0, 40);
+            clipped.push('"' + label + '" ' + clipReason);
+          }
+        }
+
+        return { hasOverflow, scrollWidth: document.documentElement.scrollWidth, vw, clipped };
+      });
+
+      if (layoutIssues.hasOverflow) {
+        throw new Error('Mobile layout bug (' + contextLabel + '): Horizontal overflow on ' + layoutIssues.vw + 'px screen (scrollWidth=' + layoutIssues.scrollWidth + ').');
+      }
+      if (layoutIssues.clipped.length > 0) {
+        throw new Error('Clipped Button Bug (' + contextLabel + '): ' + layoutIssues.clipped.slice(0, 3).join(' | '));
+      }
+      if (errors.length > 0) {
+        throw new Error('Runtime errors (' + contextLabel + '): ' + errors.join(' | '));
+      }
     };
 
     await checkLayoutAndErrors('initial screen');
@@ -1602,12 +1864,12 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
       }
 
       const verify = await verifyTechnical(bossBrief.expectsJoystick);
-      workLog.push('**🧪 ' + label + ':** עבר תקין (`' + verify.branchesTested + '` מסלולי לחיצה ב־`390×844`, ללא שגיאות קונסול או חריגת רוחב) + הופק `preview.png`.');
+      logEvent('**🧪 ' + label + ':** עבר תקין (`' + verify.branchesTested + '` מסלולי לחיצה ב־`390×844`, ללא שגיאות קונסול, גלילה אופקית או כפתורים חתוכים) + הופק `preview.png`.');
       return { ok: true, verify };
     } catch (err) {
       const hebrewErr = translateErrorToHebrew(err.message);
       console.error('❌ [' + label + '] Attempt ' + (fixRound + 1) + ' failed: ' + err.message);
-      workLog.push('**🧪 ' + label + ' (סבב ' + (fixRound + 1) + '):** נמצאה תקלה — *' + hebrewErr + '*');
+      logEvent('**🧪 ' + label + ' (סבב ' + (fixRound + 1) + '):** נמצאה תקלה — *' + hebrewErr + '*');
 
       if (fixRound >= maxFixAttempts) {
         return { ok: false, error: err.message };
@@ -1625,7 +1887,7 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
         });
         pendingTruncated = results.filter(r => r.truncated).map(r => r.fileName);
         const s = summarizeDanWrites(results);
-        workLog.push('**💻 דן (תיקון קטיעה):** השלים את ' + s.fileList + (s.extras.length ? ' (' + s.extras.join(', ') + ')' : '') + '.');
+        logEvent('**💻 דן (תיקון קטיעה · ' + s.modelsSummary + '):** השלים את ' + s.fileList + (s.extras.length ? ' (' + s.extras.join(', ') + ')' : '') + '.');
         continue;
       }
 
@@ -1641,7 +1903,10 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
         '',
         INFRA_RULES,
         '',
-        'Fix the root cause completely. Output ONLY the file(s) you actually need to modify, each wrapped in complete <file path="filename">...</file> tags (no placeholders).'
+        'PRESERVE QUALITY RULE:',
+        '- Fix the root cause cleanly WITHOUT stripping down UI polish, realistic demo drawings, handle alignments, or visible primary controls.',
+        '- For example, if an SVG image URL caused an HTTP 404, encode it properly as data:image/svg+xml;charset=utf-8,... or render it with inline <svg>/<canvas> — do NOT replace it with a crude wireframe placeholder.',
+        '- Output ONLY the file(s) you actually need to modify, each wrapped in complete <file path="filename">...</file> tags (no placeholders).'
       ].join('\n');
 
       console.log('🔧 [Dan] Fixing technical bug (attempt ' + (fixRound + 1) + '/' + maxFixAttempts + ')...');
@@ -1654,6 +1919,7 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
         checkUnclosedFile: true,
         maxContinuations: MAX_CONTINUATIONS
       });
+      const fixModelMeta = buildModelMeta(fixRes);
 
       let parsed = {};
       try {
@@ -1664,9 +1930,11 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
           bossBrief,
           luiDesign,
           reason: 'debug-fix',
-          extraContext: 'Fix this technical failure:\n' + err.message
+          extraContext: 'Fix this technical failure cleanly without degrading visuals:\n' + err.message
         });
         pendingTruncated = singleResults.filter(r => r.truncated).map(r => r.fileName);
+        const s = summarizeDanWrites(singleResults);
+        logEvent('**💻 דן (דיבאג · ' + s.modelsSummary + '):** עדכן את ' + s.fileList + ' (retry קובץ-בודד).');
         continue;
       }
 
@@ -1695,7 +1963,7 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
         if (single.truncated) pendingTruncated.push(truncFile);
       }
 
-      workLog.push('**💻 דן (דיבאג):** עדכן את ' + (written.join(', ') || 'הקוד') + (fixRes.continuationsUsed > 0 ? ' (כולל ' + fixRes.continuationsUsed + ' auto-continue)' : '') + ' כדי לפתור את התקלה.');
+      logEvent('**💻 דן (דיבאג · ' + formatModelBadge(fixModelMeta) + '):** עדכן את ' + (written.join(', ') || 'הקוד') + (fixRes.continuationsUsed > 0 ? ' (כולל ' + fixRes.continuationsUsed + ' auto-continue)' : '') + ' כדי לפתור את התקלה.');
     }
   }
 
@@ -1703,9 +1971,9 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
 }
 
 // =========================
-// STEP 5: LUI REVIEW (WITH VISION) & DAN DISCUSSION
+// STEP 5A: LUI LOCKED PUNCH LIST (STRICT PRODUCT-GRADE VISION REVIEW)
 // =========================
-async function runLuiReview(bossBrief, luiDesign, round, danLastReply = null) {
+async function runLuiPunchList(bossBrief, luiDesign) {
   const repoFiles = getRepoFiles();
   const hasScreenshot = fs.existsSync('preview.png');
   const base64Image = hasScreenshot ? fs.readFileSync('preview.png').toString('base64') : null;
@@ -1715,8 +1983,9 @@ async function runLuiReview(bossBrief, luiDesign, round, danLastReply = null) {
     .join('\n');
 
   const reviewInstructions = [
-    'You are "לואי" (lui), the UI/UX designer who created the design contract for this app.',
-    'Review round: ' + round + ' of ' + MAX_DISCUSSION_ROUNDS + '.',
+    'You are "לואי" (lui), a ruthless senior product & UI/UX designer reviewing the built mobile app before shipping.',
+    'Do NOT rubber-stamp barebones prototypes! Judge preview.png strictly like a real user opening this app on their phone for the first time.',
+    'This is your SINGLE CONSOLIDATED PUNCH-LIST REVIEW — list EVERY real BLOCKER defect right now in one batch so Dan can respond and fix ALL of them at once (no ping-pong).',
     hasScreenshot
       ? 'You are looking at BOTH Dan\'s actual code AND the real 390x844 mobile screenshot (preview.png) rendered by Playwright.'
       : 'No screenshot is available; review Dan\'s code directly.',
@@ -1724,37 +1993,51 @@ async function runLuiReview(bossBrief, luiDesign, round, danLastReply = null) {
     'Boss Product Brief:',
     JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements }, null, 2),
     '',
+    'Expected App UI Language: ' + bossBrief.appLanguageName + ' (`' + bossBrief.appLanguage + '`, `dir="' + bossBrief.appDir + '"`).',
     'Your Original Design Concept: ' + luiDesign.concept,
     'Your Design Checklist:',
     checklistText,
-    danLastReply ? '\nDan\'s response from the previous round:\n' + JSON.stringify(danLastReply, null, 2) : '',
+    '',
+    CRAFT_STANDARDS,
     '',
     'Current code files:',
     formatFilesContext(repoFiles, bossBrief.shouldModifyData),
     '',
-    'Inspect carefully:',
-    '1. Did Dan actually implement every item in your checklist?',
-    '2. Does the real screenshot look genuinely clean, legible, populated, and true to your concept? Flag broken/missing images, squished/overlapping text, stuck loading states, unstyled layouts, or glaring UX flaws.',
-    '3. Be pragmatic and fair — ONLY block approval ("approved": false) for real BLOCKER defects (missing core requirement/checklist item or clear visual/UX flaw). Do NOT block over tiny subjective pixel nudges; put those in polishNotes.',
+    'STRICT VISUAL INSPECTION — actively look for these real-world defects in preview.png (DO NOT miss them):',
+    '1. MISALIGNED OR CLIPPED HANDLES/CONTROLS: Are draggable handles/corners/pins actually sitting ON the target shape corners, connected by clear lines/masks? Are ANY circles, buttons, labels, or icons clipped at the left/right edges of 390px?',
+    '2. DEAD VERTICAL SPACE: Are there giant empty voids squeezing the main workspace or demo into a tiny strip?',
+    '3. HIDDEN PRIMARY ACTIONS: Are core user actions (such as gallery upload, camera capture, main CTA) clearly visible on the main screen — or buried behind a generic "Menu" button? If both gallery & camera are needed, verify there are separate inputs (gallery WITHOUT `capture`, camera WITH `capture="environment"`).',
+    '4. PRIMITIVE DEMO OR BROKEN GRAPHICS: Does the demo/sample look like a crude 5-line wireframe, missing artwork, broken image, or have text overlapping drawn lines?',
+    '5. BUTTON WRAPPING, TYPOS & LANGUAGE: Do toolbar buttons awkwardly wrap to 2 lines, have spelling typos, or use the wrong UI language?',
+    '6. SHIPPED-PRODUCT BAR: Would a real user say "this looks polished and ready to use" or "this looks like an unfinished student wireframe"? If it looks unfinished or fails ANY item above, set "approved": false and list concrete, pixel-actionable fixes in "punchList".',
     '',
     'Output ONLY a valid JSON object (no commentary outside JSON):',
     '{',
-    '  "approved": true,',
-    '  "visualSummary": "1-2 sentences describing what you actually see in preview.png (or code if no image)",',
+    '  "approved": false,',
+    '  "visualSummary": "Honest 1-2 sentences describing literally what you see in preview.png (where elements sit, empty space, visible buttons, demo quality)",',
+    '  "visualAudit": {',
+    '    "looksLikeShippedApp": false,',
+    '    "deadSpaceIssue": "None OR exact description",',
+    '    "alignmentAndHandlesIssue": "None OR exact description",',
+    '    "primaryActionsVisible": true,',
+    '    "demoAndTextQuality": "None OR exact description"',
+    '  },',
     '  "checklistResults": [',
     '    { "id": "C1", "status": "PASS", "severity": "BLOCKER", "note": "Brief reason" }',
     '  ],',
-    '  "blockerFeedback": ["Concrete change needed for BLOCKER items only. Empty array if approved"],',
-    '  "polishNotes": ["Optional minor polish ideas (non-blocking)"],',
-    '  "messageToDan": "Short natural Hebrew message to Dan"',
+    '  "punchList": [',
+    '    { "id": "A1", "checklistId": "C2", "file": "style.css", "issue": "Concrete defect", "fix": "Exact actionable change Dan should make" }',
+    '  ],',
+    '  "polishNotes": ["Optional tiny subjective tweaks (non-blocking)"],',
+    '  "messageToDan": "Short honest Hebrew message to Dan"',
     '}'
   ].join('\n');
 
-  console.log('\n👁️ [Lui] Reviewing implementation & preview.png (round ' + round + '/' + MAX_DISCUSSION_ROUNDS + ')...');
+  console.log('\n👁️ [Lui] Running strict single consolidated punch-list review (vision + thinking)...');
 
-  let text = '';
-  let usedModel = LUI_VISION_MODEL;
+  let res = null;
   let usedVision = false;
+  let visionError = '';
 
   if (base64Image) {
     try {
@@ -1767,32 +2050,32 @@ async function runLuiReview(bossBrief, luiDesign, round, danLastReply = null) {
           ]
         }
       ];
-      const res = await callModelWithAutoContinue(visionMessages, [LUI_VISION_MODEL], {
-        maxTokens: 4096,
-        enableThinking: false,
+      res = await callModelWithAutoContinue(visionMessages, [LUI_VISION_MODEL], {
+        maxTokens: 12288,
+        enableThinking: true,
+        reasoningEffort: 'medium',
         temperature: 0.15,
-        tag: 'Lui-Vision-R' + round
+        tag: 'Lui-PunchList-Vision'
       });
-      text = res.text;
-      usedModel = res.model;
       usedVision = true;
     } catch (err) {
-      console.log('⚠️ [Lui] Vision review failed (' + err.message + '), falling back to code-only review...');
+      visionError = err.message;
+      console.log('⚠️ [Lui] Vision punch-list failed (' + err.message + '), falling back to code-only review...');
     }
   }
 
-  if (!text) {
-    const fallbackRes = await callModelWithAutoContinue(reviewInstructions, LUI_DESIGN_MODELS, {
-      maxTokens: 4096,
-      enableThinking: false,
+  if (!res) {
+    res = await callModelWithAutoContinue(reviewInstructions, LUI_DESIGN_MODELS, {
+      maxTokens: 12288,
+      enableThinking: true,
+      reasoningEffort: 'medium',
       temperature: 0.15,
-      tag: 'Lui-CodeReview-R' + round
+      tag: 'Lui-PunchList-Code'
     });
-    text = fallbackRes.text;
-    usedModel = fallbackRes.model;
   }
 
-  const parsed = extractBalancedJson(text) || {};
+  const modelMeta = buildModelMeta(res);
+  const parsed = extractBalancedJson(res.text) || {};
   const checklistResults = Array.isArray(parsed.checklistResults)
     ? parsed.checklistResults.map((r, i) => ({
         id: r?.id || ('C' + (i + 1)),
@@ -1803,123 +2086,403 @@ async function runLuiReview(bossBrief, luiDesign, round, danLastReply = null) {
     : [];
 
   const failedBlockers = checklistResults.filter(r => r.severity === 'BLOCKER' && r.status !== 'PASS');
-  const blockerFeedback = Array.isArray(parsed.blockerFeedback)
-    ? parsed.blockerFeedback.map(s => String(s || '').trim()).filter(Boolean)
+
+  const rawAudit = parsed.visualAudit && typeof parsed.visualAudit === 'object' ? parsed.visualAudit : null;
+  const visualAudit = rawAudit
+    ? {
+        looksLikeShippedApp: rawAudit.looksLikeShippedApp !== false,
+        deadSpaceIssue: String(rawAudit.deadSpaceIssue || '').trim(),
+        alignmentAndHandlesIssue: String(rawAudit.alignmentAndHandlesIssue || '').trim(),
+        primaryActionsVisible: rawAudit.primaryActionsVisible !== false,
+        demoAndTextQuality: String(rawAudit.demoAndTextQuality || '').trim()
+      }
+    : null;
+
+  let punchList = Array.isArray(parsed.punchList)
+    ? parsed.punchList.map((item, idx) => ({
+        id: String(item?.id || ('A' + (idx + 1))).trim(),
+        checklistId: item?.checklistId ? String(item.checklistId).trim() : '',
+        file: normalizeFileName(item?.file || ''),
+        issue: String(item?.issue || '').trim(),
+        fix: String(item?.fix || '').trim()
+      })).filter(item => item.issue || item.fix)
     : [];
 
-  const approved = Boolean(parsed.approved) && failedBlockers.length === 0 && (blockerFeedback.length === 0 || Boolean(parsed.approved));
+  if (punchList.length === 0 && failedBlockers.length > 0) {
+    punchList = failedBlockers.map((fb, idx) => ({
+      id: 'A' + (idx + 1),
+      checklistId: fb.id,
+      file: '',
+      issue: fb.note || ('Checklist item ' + fb.id + ' failed'),
+      fix: 'Resolve checklist item ' + fb.id
+    }));
+  }
+
+  // Prevent contradictory rubber-stamp approvals when visualAudit itself flagged a failure
+  if (punchList.length === 0 && visualAudit && (!visualAudit.looksLikeShippedApp || !visualAudit.primaryActionsVisible)) {
+    const reasons = [visualAudit.deadSpaceIssue, visualAudit.alignmentAndHandlesIssue, visualAudit.demoAndTextQuality]
+      .filter(s => s && !/^none\b/i.test(s));
+    if (!visualAudit.primaryActionsVisible) {
+      punchList.push({
+        id: 'A1',
+        checklistId: '',
+        file: 'index.html',
+        issue: 'Primary user actions are hidden or not directly reachable on the main screen.',
+        fix: 'Expose primary actions directly on the main screen with crisp labels (separate gallery and camera inputs when relevant).'
+      });
+    }
+    if (!visualAudit.looksLikeShippedApp) {
+      punchList.push({
+        id: 'A' + (punchList.length + 1),
+        checklistId: '',
+        file: 'style.css',
+        issue: reasons.join('; ') || 'The UI still looks like a barebones prototype instead of a shipped mobile app.',
+        fix: 'Fix spatial balance, handle/overlay alignment, demo fidelity, and control polish across 390x844.'
+      });
+    }
+  }
+
+  const approved = Boolean(parsed.approved) && punchList.length === 0 && failedBlockers.length === 0;
   const review = {
-    approved: approved && failedBlockers.length === 0,
+    approved,
     usedVision,
-    model: usedModel,
+    visionError,
+    modelMeta,
     visualSummary: parsed.visualSummary || '',
+    visualAudit,
     checklistResults,
-    failedBlockers,
-    blockerFeedback,
+    punchList,
     polishNotes: Array.isArray(parsed.polishNotes) ? parsed.polishNotes.filter(Boolean) : [],
-    messageToDan: parsed.messageToDan || (approved ? 'נראה מצוין! מאשר להעלות לאתר.' : 'מצאתי כמה סעיפים מהותיים שדורשים תיקון לפני העלאה.')
+    messageToDan: parsed.messageToDan || (approved ? 'נראה ברמה של מוצר מוגמר! אין חוסמים — מאשר להעלות לאתר.' : 'ריכזתי את כל הליקויים המהותיים ברשימה אחת כדי שתטפל בהכל בבת אחת.')
   };
 
-  console.log('👁️ [Lui] Verdict: ' + (review.approved ? 'APPROVED' : 'CHANGES_REQUESTED') + ' (vision=' + usedVision + ', failedBlockers=' + failedBlockers.length + ')');
-  const modeNote = usedVision ? 'עם ראייה על `preview.png`' : 'בדיקת קוד בלבד (fallback)';
-  const feedbackPreview = !review.approved && review.blockerFeedback.length > 0
-    ? ' — *דרישות תיקון:* ' + review.blockerFeedback.slice(0, 3).join(' | ')
+  console.log('👁️ [Lui] Punch list verdict: ' + (review.approved ? 'APPROVED' : 'PUNCH_LIST (' + review.punchList.length + ' items)') + ' (vision=' + usedVision + ', model=' + modelMeta.model + ')');
+  const modeNote = usedVision
+    ? 'עם ראייה על `preview.png`'
+    : 'בדיקת קוד בלבד (fallback' + (visionError ? ': ' + visionError.slice(0, 80) : '') + ')';
+  const auditNote = visualAudit
+    ? ' · *ביקורת מוצר:* ' + (visualAudit.looksLikeShippedApp ? 'מוצר מוכן' : 'נראה כמו אבטיפוס') + ', פעולות ראשיות גלויות: ' + (visualAudit.primaryActionsVisible ? 'כן' : 'לא')
     : '';
-  workLog.push('**🎨 לואי — בדיקת סבב ' + round + ' (' + modeNote + '):** ' + review.messageToDan + feedbackPreview);
+  const itemsPreview = review.punchList.length > 0
+    ? ' — *רשימת ליקויים נעולה:* ' + review.punchList.map(it => '`' + it.id + '` ' + (it.issue || it.fix)).join(' | ')
+    : '';
+  logEvent('**🎨 לואי — דוח ליקויים מרוכז (' + modeNote + ' · ' + formatModelBadge(modelMeta) + '):** ' + review.messageToDan + auditNote + itemsPreview);
   return review;
 }
 
-async function runDanDiscussionResponse(bossBrief, luiDesign, luiReview, round, allowFixing = true) {
+// =========================
+// STEP 5B: DAN CONSOLIDATED RESPONSE + FIX (ONE PASS)
+// =========================
+async function runDanConsolidatedFix(bossBrief, luiDesign, punchListReview) {
   const repoFiles = getRepoFiles();
+  const punchList = punchListReview.punchList;
+
   const prompt = [
-    'You are "דן" (dan), replying to Lui\'s review in discussion round ' + round + '.',
+    'You are "דן" (dan), the senior engineer responding to Lui\'s consolidated punch list AND applying all agreed fixes in ONE SINGLE PASS.',
     '',
-    'Boss Brief:',
+    'APP UI LANGUAGE: ' + bossBrief.appLanguageName + ' (`<html lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '">`).',
+    '',
+    'Boss Product Brief:',
     JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements }, null, 2),
     '',
-    'Lui\'s review verdict:',
-    JSON.stringify({
-      visualSummary: luiReview.visualSummary,
-      failedBlockers: luiReview.failedBlockers,
-      blockerFeedback: luiReview.blockerFeedback,
-      messageToDan: luiReview.messageToDan
-    }, null, 2),
+    'Lui\'s Visual Summary of preview.png: ' + (punchListReview.visualSummary || '(none)'),
+    'Lui\'s Locked Punch List (address EVERY item by ID):',
+    JSON.stringify(punchList, null, 2),
     '',
     'Current repository files:',
     formatFilesContext(repoFiles, bossBrief.shouldModifyData),
     '',
-    allowFixing
-      ? 'Respond honestly and pragmatically: agree to fix valid visual/UX/functional issues, and only dispute an item if it genuinely conflicts with the issue, breaks something technical, or is unrealistic. List the exact root files you will modify.'
-      : 'This is the final round before the Boss breaks the tie. Summarize your final position honestly — what is already satisfied, and why you agree or disagree with Lui\'s remaining blockers.',
+    INFRA_RULES,
     '',
-    'Output ONLY a valid JSON object (no commentary outside JSON):',
+    CRAFT_STANDARDS,
+    '',
+    'INSTRUCTIONS:',
+    '1. First, output a <decisions>...</decisions> block containing a valid JSON object responding honestly to EVERY punch-list item:',
+    '   - Use "FIX" for valid visual/UX/functional issues and apply them right now in the <file> blocks below.',
+    '   - Use "DISPUTE" ONLY if an item genuinely contradicts the issue, breaks something technical, or is unrealistic (explain why concisely).',
+    '2. Immediately after </decisions>, output the COMPLETE updated content (never placeholders) of ONLY the file(s) you modified to implement your "FIX" items, each wrapped in <file path="filename">...</file>.',
+    '   (If you marked ALL items as "DISPUTE", output no <file> blocks.)',
+    '',
+    'EXACT FORMAT:',
+    '<decisions>',
     '{',
-    '  "agreesWithAll": true,',
-    '  "reply": "Short natural Hebrew reply from Dan to Lui",',
-    '  "disputedItems": [{ "id": "C2", "reason": "Why Dan disagrees" }],',
-    '  "filesToModify": ["style.css", "app.js"]',
-    '}'
+    '  "reply": "Short natural Hebrew summary from Dan to Lui",',
+    '  "itemDecisions": [',
+    '    { "id": "A1", "action": "FIX", "reason": "Short reason / what you changed" }',
+    '  ]',
+    '}',
+    '</decisions>',
+    '<file path="style.css">',
+    '...complete updated file...',
+    '</file>'
   ].join('\n');
 
-  console.log('\n💬 [Dan] Responding to Lui\'s review (round ' + round + ')...');
-  const { text, model } = await callModelWithAutoContinue(prompt, DAN_CODE_MODELS, {
-    maxTokens: 8192,
+  console.log('\n💬💻 [Dan] Responding to full punch list and applying fixes in one pass...');
+  const res = await callModelWithAutoContinue(prompt, DAN_CODE_MODELS, {
+    maxTokens: DEFAULT_MAX_TOKENS,
     enableThinking: true,
     reasoningEffort: 'medium',
-    tag: 'Dan-Discuss-R' + round
+    tag: 'Dan-PunchFix',
+    allowAutoContinue: true,
+    checkUnclosedFile: true,
+    maxContinuations: MAX_CONTINUATIONS
   });
+  const modelMeta = buildModelMeta(res);
 
-  const parsed = extractBalancedJson(text) || {};
-  const filesToModify = Array.isArray(parsed.filesToModify)
-    ? parsed.filesToModify
-        .map(normalizeFileName)
-        .filter(f => isAllowedFile(f) && (f !== 'data.json' || bossBrief.shouldModifyData))
-    : [];
+  const { decisions, files } = extractDecisionsAndFiles(res.text);
+  const truncFile = files.__truncatedFile || null;
+  delete files.__truncatedFile;
 
-  const response = {
-    agreesWithAll: Boolean(parsed.agreesWithAll),
-    reply: parsed.reply || (allowFixing ? 'קיבלתי את ההערות של לואי ואני מתקן עכשיו את הקבצים הרלוונטיים.' : 'מציג את עמדתי בפני הבוס להכרעה סופית.'),
-    disputedItems: Array.isArray(parsed.disputedItems) ? parsed.disputedItems : [],
-    filesToModify,
-    model
+  const writtenFiles = [];
+  const truncatedFiles = [];
+
+  for (const [rawName, content] of Object.entries(files)) {
+    const cleanName = normalizeFileName(rawName);
+    if (cleanName === 'data.json' && !bossBrief.shouldModifyData) continue;
+    if (await writeGeneratedFile(cleanName, content)) {
+      writtenFiles.push(cleanName);
+    }
+  }
+  organizeAndCleanupUnusedAssets();
+
+  if (truncFile && isAllowedFile(truncFile) && (truncFile !== 'data.json' || bossBrief.shouldModifyData)) {
+    console.log('🔁 [Dan] Re-generating truncated punch-fix file "' + truncFile + '" standalone...');
+    const single = await generateSingleFileWithDan(truncFile, {
+      bossBrief,
+      luiDesign,
+      reason: 'punch-trunc-fix',
+      extraContext: 'Complete the previous punch-list fix that got truncated. Punch list:\n' + JSON.stringify(punchList, null, 2)
+    });
+    if (single.wrote && !writtenFiles.includes(truncFile)) writtenFiles.push(truncFile);
+    if (single.truncated) truncatedFiles.push(truncFile);
+  }
+
+  const rawItemDecisions = Array.isArray(decisions?.itemDecisions) ? decisions.itemDecisions : [];
+  const decisionMap = new Map(
+    rawItemDecisions.map(d => [
+      String(d?.id || '').trim(),
+      {
+        id: String(d?.id || '').trim(),
+        action: String(d?.action || 'FIX').toUpperCase() === 'DISPUTE' ? 'DISPUTE' : 'FIX',
+        reason: String(d?.reason || '').trim()
+      }
+    ])
+  );
+
+  const itemDecisions = punchList.map(item =>
+    decisionMap.get(item.id) || {
+      id: item.id,
+      action: writtenFiles.length > 0 ? 'FIX' : 'DISPUTE',
+      reason: writtenFiles.length > 0 ? 'טופל במסגרת עדכון הקבצים.' : 'לא בוצע שינוי בקובץ.'
+    }
+  );
+
+  const fixedItemIds = itemDecisions.filter(d => d.action === 'FIX').map(d => d.id);
+  const disputedItems = itemDecisions
+    .filter(d => d.action === 'DISPUTE')
+    .map(d => {
+      const orig = punchList.find(p => p.id === d.id);
+      return { id: d.id, issue: orig?.issue || '', reason: d.reason };
+    });
+
+  if (fixedItemIds.length > 0 && writtenFiles.length === 0 && truncatedFiles.length === 0) {
+    const targetHints = [...new Set(
+      punchList
+        .filter(p => fixedItemIds.includes(p.id) && p.file && isAllowedFile(p.file))
+        .map(p => p.file)
+    )];
+    const fallbackTargets = buildDanWriteOrder(bossBrief, targetHints.length > 0 ? targetHints : ['style.css', 'app.js']);
+    console.log('⚠️ [Dan] Marked FIX without outputting files — running file-by-file fallback on [' + fallbackTargets.join(', ') + ']');
+    const fbResults = await runDanFileByFile(fallbackTargets, {
+      bossBrief,
+      luiDesign,
+      reason: 'punch-fallback',
+      extraContext: 'Apply these agreed punch-list fixes:\n' + JSON.stringify(punchList.filter(p => fixedItemIds.includes(p.id)), null, 2),
+      allowNoChanges: true
+    });
+    for (const r of fbResults) {
+      if (r.wrote && !writtenFiles.includes(r.fileName)) writtenFiles.push(r.fileName);
+      if (r.truncated && !truncatedFiles.includes(r.fileName)) truncatedFiles.push(r.fileName);
+    }
+  }
+
+  const reply = decisions?.reply || (writtenFiles.length > 0 ? 'קיבלתי את הרשימה של לואי וטיפלתי בסעיפים המוסכמים בבת אחת.' : 'חולק על הסעיפים ומעביר להכרעת הבוס.');
+  const fileSummary = writtenFiles.length > 0 ? writtenFiles.map(f => '`' + f + '`').join(', ') : 'ללא עריכת קבצים';
+  const decisionSummary = itemDecisions.map(d => '`' + d.id + '` ' + (d.action === 'FIX' ? '✅ FIX' : '⚖️ DISPUTE')).join(' | ');
+  const contNote = res.continuationsUsed > 0 ? ' (כולל ' + res.continuationsUsed + ' auto-continue)' : '';
+
+  logEvent('**💻 דן — תגובה ותיקון מרוכז (' + formatModelBadge(modelMeta) + '):** ' + reply + ' — *החלטות:* ' + decisionSummary + ' — *קבצים:* ' + fileSummary + contNote + '.');
+
+  return {
+    reply,
+    itemDecisions,
+    fixedItemIds,
+    disputedItems,
+    writtenFiles,
+    truncatedFiles,
+    modelMeta
   };
-
-  const disputeNote = response.disputedItems.length > 0
-    ? ' *(חולק על ' + response.disputedItems.length + ' סעיפים להכרעה)*'
-    : '';
-  workLog.push('**💻 דן — תגובה לדיון (סבב ' + round + '):** ' + response.reply + disputeNote);
-  return response;
 }
 
 // =========================
-// STEP 6: BOSS TIE-BREAKER
+// STEP 5C: LUI CLOSEOUT VERIFICATION (LOCKED TO FIXED ITEMS ONLY)
 // =========================
-async function runBossTieBreaker(bossBrief, luiDesign, lastLuiReview, lastDanResponse) {
+async function runLuiCloseoutVerify(bossBrief, punchList, fixedItemIds, danFixResult) {
+  const fixedItems = punchList.filter(item => fixedItemIds.includes(item.id));
+  const repoFiles = getRepoFiles();
+  const hasScreenshot = fs.existsSync('preview.png');
+  const base64Image = hasScreenshot ? fs.readFileSync('preview.png').toString('base64') : null;
+
+  const instructions = [
+    'You are "לואי" (lui) performing a FINAL CLOSEOUT CHECK on the updated app.',
+    'STRICT LOCK RULE: Verify ONLY the specific punch-list items listed below that Dan just fixed.',
+    'DO NOT invent new unrelated design requests, and DO NOT reopen items outside this list.',
+    'Only mark an item "STILL_OPEN" if the screenshot/code shows it was genuinely NOT fixed, and only flag "regressionFound": true if Dan\'s fix introduced a severe breakage (clipped controls, blank screen, overlapping unreadable UI, broken images, or lost core feature).',
+    '',
+    hasScreenshot
+      ? 'Inspect the updated 390x844 mobile screenshot (preview.png) AND the updated code.'
+      : 'No screenshot available; inspect the updated code.',
+    '',
+    'Punch-list items Dan claims to have fixed:',
+    JSON.stringify(fixedItems, null, 2),
+    '',
+    'Dan\'s response:',
+    danFixResult.reply,
+    '',
+    'Updated repository files:',
+    formatFilesContext(repoFiles, bossBrief.shouldModifyData),
+    '',
+    'Output ONLY a valid JSON object (no commentary outside JSON):',
+    '{',
+    '  "allResolved": true,',
+    '  "visualSummary": "1 sentence describing the updated preview.png",',
+    '  "itemsStatus": [',
+    '    { "id": "A1", "status": "RESOLVED", "note": "Brief verification note" }',
+    '  ],',
+    '  "regressionFound": false,',
+    '  "regressionNote": "",',
+    '  "messageToDan": "Short natural Hebrew closeout message to Dan"',
+    '}'
+  ].join('\n');
+
+  console.log('\n👁️ [Lui] Running locked closeout check on ' + fixedItems.length + ' fixed item(s) (vision + thinking)...');
+
+  let res = null;
+  let usedVision = false;
+  let visionError = '';
+
+  if (base64Image) {
+    try {
+      const visionMessages = [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: instructions },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,' + base64Image } }
+          ]
+        }
+      ];
+      res = await callModelWithAutoContinue(visionMessages, [LUI_VISION_MODEL], {
+        maxTokens: 8192,
+        enableThinking: true,
+        reasoningEffort: 'medium',
+        temperature: 0.1,
+        tag: 'Lui-Closeout-Vision'
+      });
+      usedVision = true;
+    } catch (err) {
+      visionError = err.message;
+      console.log('⚠️ [Lui] Vision closeout failed (' + err.message + '), falling back to code-only check...');
+    }
+  }
+
+  if (!res) {
+    res = await callModelWithAutoContinue(instructions, LUI_DESIGN_MODELS, {
+      maxTokens: 8192,
+      enableThinking: true,
+      reasoningEffort: 'medium',
+      temperature: 0.1,
+      tag: 'Lui-Closeout-Code'
+    });
+  }
+
+  const modelMeta = buildModelMeta(res);
+  const parsed = extractBalancedJson(res.text) || {};
+  const itemsStatus = Array.isArray(parsed.itemsStatus)
+    ? parsed.itemsStatus.map(s => ({
+        id: String(s?.id || '').trim(),
+        status: String(s?.status || 'RESOLVED').toUpperCase() === 'STILL_OPEN' ? 'STILL_OPEN' : 'RESOLVED',
+        note: String(s?.note || '').trim()
+      }))
+    : fixedItems.map(fi => ({ id: fi.id, status: 'RESOLVED', note: '' }));
+
+  const statusById = new Map(itemsStatus.map(s => [s.id, s]));
+  const stillOpenItems = fixedItems
+    .filter(fi => statusById.get(fi.id)?.status === 'STILL_OPEN')
+    .map(fi => ({ ...fi, closeoutNote: statusById.get(fi.id)?.note || '' }));
+
+  const regressionFound = Boolean(parsed.regressionFound);
+  const regressionNote = String(parsed.regressionNote || '').trim();
+  const allResolved = stillOpenItems.length === 0 && !regressionFound && parsed.allResolved !== false;
+
+  if (!allResolved && stillOpenItems.length === 0 && !regressionFound) {
+    stillOpenItems.push({
+      id: 'CLOSEOUT',
+      checklistId: '',
+      file: '',
+      issue: parsed.messageToDan || 'Lui did not confirm all fixes were resolved',
+      fix: '',
+      closeoutNote: parsed.visualSummary || ''
+    });
+  }
+
+  const statusText = itemsStatus.map(s => '`' + s.id + '` ' + (s.status === 'RESOLVED' ? '✅' : '❌')).join(' | ');
+  const modeNote = usedVision
+    ? 'עם ראייה על `preview.png`'
+    : 'בדיקת קוד בלבד (fallback' + (visionError ? ': ' + visionError.slice(0, 80) : '') + ')';
+  const messageToDan = parsed.messageToDan || (allResolved ? 'התיקונים נראים טוב — סגרנו את כל הסעיפים!' : 'חלק מהסעיפים עדיין לא נסגרו או שנוצרה רגרסיה — מעביר להכרעת הבוס.');
+
+  console.log('👁️ [Lui] Closeout verdict: ' + (allResolved ? 'RESOLVED' : 'OPEN (' + stillOpenItems.length + ' open, regression=' + regressionFound + ')'));
+  logEvent('**🎨 לואי — אימות סגירה (' + modeNote + ' · ' + formatModelBadge(modelMeta) + '):** ' + messageToDan + (statusText ? ' — ' + statusText : '') + (regressionFound && regressionNote ? ' — *רגרסיה:* ' + regressionNote : ''));
+
+  return {
+    allResolved,
+    regressionFound,
+    regressionNote,
+    itemsStatus,
+    stillOpenItems,
+    usedVision,
+    modelMeta,
+    visualSummary: parsed.visualSummary || '',
+    messageToDan
+  };
+}
+
+// =========================
+// STEP 6: BOSS TIE-BREAKER (ONLY ON REAL DISPUTES / UNRESOLVED ITEMS)
+// =========================
+async function runBossTieBreaker(bossBrief, { disputedItems, stillOpenItems, regressionFound, regressionNote, lastVisualSummary, danReply }) {
   const repoFiles = getRepoFiles();
   const prompt = [
-    'You are "הבוס" (The Boss) acting as the final tie-breaker between Lui (UI/UX designer) and Dan (engineer).',
-    'After ' + MAX_DISCUSSION_ROUNDS + ' review rounds, they have not fully agreed.',
+    'You are "הבוס" (The Boss) acting as the final tie-breaker ONLY for unresolved or disputed items between Lui and Dan.',
     '',
     'Your original brief:',
     JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements }, null, 2),
     '',
-    'Lui\'s final review (including what Lui saw in preview.png):',
-    JSON.stringify({
-      visualSummary: lastLuiReview.visualSummary,
-      failedBlockers: lastLuiReview.failedBlockers,
-      blockerFeedback: lastLuiReview.blockerFeedback,
-      messageToDan: lastLuiReview.messageToDan
-    }, null, 2),
-    '',
-    'Dan\'s final response:',
-    JSON.stringify(lastDanResponse, null, 2),
+    'Latest visual summary from Lui (preview.png): ' + (lastVisualSummary || '(none)'),
+    'Items Dan disputed:',
+    JSON.stringify(disputedItems, null, 2),
+    'Items Lui marked STILL_OPEN after Dan\'s fix attempt:',
+    JSON.stringify(stillOpenItems, null, 2),
+    regressionFound ? 'Severe regression reported by Lui: ' + regressionNote : '',
+    'Dan\'s response summary: ' + danReply,
     '',
     'Current files:',
     formatFilesContext(repoFiles, bossBrief.shouldModifyData),
     '',
     'Make a decisive, practical product ruling:',
-    '- Choose "APPROVE" if the app already delivers the user goal well and Lui\'s remaining items are minor/debatable/low-impact.',
-    '- Choose "FINAL_FIX" if there is a real, important flaw worth one last targeted fix by Dan.',
+    '- Choose "APPROVE" if the app already delivers the user goal well and remaining items are minor/debatable/low-impact.',
+    '- Choose "FINAL_FIX" ONLY if there is a real, important flaw worth one last targeted fix by Dan.',
     '',
     'Output ONLY a valid JSON object (no commentary outside JSON):',
     '{',
@@ -1928,17 +2491,18 @@ async function runBossTieBreaker(bossBrief, luiDesign, lastLuiReview, lastDanRes
     '  "finalInstructions": "Only if FINAL_FIX: concrete minimal instructions for Dan",',
     '  "filesToModify": []',
     '}'
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 
-  console.log('\n⚖️ [Boss] Breaking the tie between Lui and Dan...');
-  const { text, model } = await callModelWithAutoContinue(prompt, BOSS_MODELS, {
+  console.log('\n⚖️ [Boss] Breaking the tie on disputed/unresolved items...');
+  const res = await callModelWithAutoContinue(prompt, BOSS_MODELS, {
     maxTokens: 8192,
     enableThinking: true,
     reasoningEffort: 'medium',
     tag: 'Boss-TieBreak'
   });
+  const modelMeta = buildModelMeta(res);
 
-  const parsed = extractBalancedJson(text) || {};
+  const parsed = extractBalancedJson(res.text) || {};
   const decision = String(parsed.decision || 'APPROVE').toUpperCase() === 'FINAL_FIX' ? 'FINAL_FIX' : 'APPROVE';
   const filesToModify = Array.isArray(parsed.filesToModify)
     ? parsed.filesToModify
@@ -1951,11 +2515,11 @@ async function runBossTieBreaker(bossBrief, luiDesign, lastLuiReview, lastDanRes
     reason: parsed.reason || (decision === 'APPROVE' ? 'האפליקציה עונה היטב על המטרה ועובדת טכנית, ולכן אישרתי העלאה.' : 'נדרש תיקון אחרון ממוקד לפני העלאה.'),
     finalInstructions: parsed.finalInstructions || '',
     filesToModify,
-    model
+    modelMeta
   };
 
   console.log('⚖️ [Boss] Ruling: ' + ruling.decision + ' — ' + ruling.reason);
-  workLog.push('**⚖️ הכרעת הבוס (`' + ruling.decision + '`):** ' + ruling.reason);
+  logEvent('**⚖️ הכרעת הבוס (`' + ruling.decision + '` · ' + formatModelBadge(modelMeta) + '):** ' + ruling.reason);
   return ruling;
 }
 
@@ -1963,7 +2527,8 @@ async function runBossTieBreaker(bossBrief, luiDesign, lastLuiReview, lastDanRes
 // MAIN ORCHESTRATOR
 // =========================
 async function main() {
-  console.log('🏗️ Starting team pipeline: Boss -> Lui (UI/UX) -> Dan (file-by-file) -> Tech Debug -> Review/Discussion -> Boss Tie-Breaker');
+  console.log('🏗️ Starting team pipeline: Boss -> Lui (UI/UX + Craft) -> Dan (file-by-file) -> Tech Debug -> Strict Consolidated Punch List (Vision+Thinking) -> Dan Response+Fix -> Closeout -> Boss (only if disputed/unresolved)');
+  saveProgressLog();
 
   // 1. Boss defines the brief
   const bossBrief = await runBossBrief();
@@ -1981,9 +2546,9 @@ async function main() {
     allowNoChanges: !bossBrief.isScratch
   });
   const initSummary = summarizeDanWrites(initialResults);
-  workLog.push('**💻 דן (כתיבת קוד קובץ-אחר-קובץ):** בנה את ' + initSummary.fileList + (initSummary.extras.length ? ' (' + initSummary.extras.join(', ') + ')' : '') + '.');
+  logEvent('**💻 דן (כתיבת קוד קובץ-אחר-קובץ · ' + initSummary.modelsSummary + '):** בנה את ' + initSummary.fileList + (initSummary.extras.length ? ' (' + initSummary.extras.join(', ') + ')' : '') + '.');
 
-  // 4. Technical debug BEFORE Lui's discussion & visual check
+  // 4. Technical debug BEFORE Lui's consolidated punch-list review
   const techResult = await runTechnicalDebugLoop({
     bossBrief,
     luiDesign,
@@ -1998,99 +2563,83 @@ async function main() {
     process.exit(1);
   }
 
-  // 5. Discussion & agreement loop (Lui with Vision + Dan)
-  let agreed = false;
-  let lastLuiReview = null;
-  let lastDanResponse = null;
+  // 5A. Lui's single consolidated punch-list review (with Vision + Thinking on preview.png)
+  const punchListReview = await runLuiPunchList(bossBrief, luiDesign);
 
-  for (let round = 1; round <= MAX_DISCUSSION_ROUNDS; round++) {
-    lastLuiReview = await runLuiReview(bossBrief, luiDesign, round, lastDanResponse);
+  if (punchListReview.approved) {
+    logEvent('**🤝 הסכמה:** לואי אישר את האפליקציה כבר בביקורת המרוכזת הראשונה — עוברים להעלאה לאתר!');
+  } else {
+    // 5B. Dan responds AND fixes all agreed items in one single pass
+    const danFix = await runDanConsolidatedFix(bossBrief, luiDesign, punchListReview);
 
-    if (lastLuiReview.approved) {
-      agreed = true;
-      workLog.push('**🤝 הסכמה:** לואי ודן הגיעו להסכמה מלאה בסבב ' + round + ' — עוברים להעלאה לאתר!');
-      break;
-    }
+    let closeout = {
+      allResolved: true,
+      regressionFound: false,
+      regressionNote: '',
+      stillOpenItems: [],
+      visualSummary: punchListReview.visualSummary
+    };
 
-    const isLastRound = round >= MAX_DISCUSSION_ROUNDS;
-    lastDanResponse = await runDanDiscussionResponse(bossBrief, luiDesign, lastLuiReview, round, !isLastRound);
-
-    if (isLastRound) {
-      break;
-    }
-
-    if (lastDanResponse.filesToModify.length === 0) {
-      console.log('💬 [Dan] Disputed items without requesting code edits — escalating directly to Boss tie-breaker.');
-      break;
-    }
-
-    const fixOrder = buildDanWriteOrder(bossBrief, lastDanResponse.filesToModify);
-    const fixContext = [
-      'Lui\'s review feedback (round ' + round + '):',
-      JSON.stringify({
-        visualSummary: lastLuiReview.visualSummary,
-        failedBlockers: lastLuiReview.failedBlockers,
-        blockerFeedback: lastLuiReview.blockerFeedback
-      }, null, 2),
-      'Dan\'s agreed response:',
-      lastDanResponse.reply,
-      lastDanResponse.disputedItems.length > 0 ? 'Items Dan disputed (do NOT force if harmful): ' + JSON.stringify(lastDanResponse.disputedItems) : ''
-    ].filter(Boolean).join('\n');
-
-    const fixResults = await runDanFileByFile(fixOrder, {
-      bossBrief,
-      luiDesign,
-      reason: 'review-fix-r' + round,
-      extraContext: fixContext,
-      allowNoChanges: true
-    });
-    const fixSummary = summarizeDanWrites(fixResults);
-    workLog.push('**💻 דן (תיקון בעקבות הדיון):** עדכן את ' + fixSummary.fileList + (fixSummary.extras.length ? ' (' + fixSummary.extras.join(', ') + ')' : '') + '.');
-
-    const postFixCheck = await runTechnicalDebugLoop({
-      bossBrief,
-      luiDesign,
-      initialTruncatedFiles: fixSummary.truncFiles,
-      maxFixAttempts: MAX_POST_REVIEW_DEBUG_ATTEMPTS,
-      label: 'דיבאג חוזר אחרי תיקוני לואי'
-    });
-
-    if (!postFixCheck.ok) {
-      writeWorkSummary(false);
-      console.error('Failed technical verification after review fixes.');
-      process.exit(1);
-    }
-  }
-
-  // 6. Boss tie-breaker if Lui and Dan did not reach agreement
-  if (!agreed) {
-    const ruling = await runBossTieBreaker(bossBrief, luiDesign, lastLuiReview, lastDanResponse);
-
-    if (ruling.decision === 'FINAL_FIX') {
-      const targetFiles = ruling.filesToModify.length > 0 ? ruling.filesToModify : ['style.css', 'app.js'];
-      const finalOrder = buildDanWriteOrder(bossBrief, targetFiles);
-      const finalResults = await runDanFileByFile(finalOrder, {
+    if (danFix.writtenFiles.length > 0 || danFix.truncatedFiles.length > 0) {
+      const postFixCheck = await runTechnicalDebugLoop({
         bossBrief,
         luiDesign,
-        reason: 'boss-final-fix',
-        extraContext: 'BOSS FINAL RULING INSTRUCTIONS:\n' + ruling.finalInstructions + '\nReason: ' + ruling.reason,
-        allowNoChanges: true
-      });
-      const finalSummary = summarizeDanWrites(finalResults);
-      workLog.push('**💻 דן (ביצוע הכרעת הבוס):** עדכן את ' + finalSummary.fileList + (finalSummary.extras.length ? ' (' + finalSummary.extras.join(', ') + ')' : '') + '.');
-
-      const finalTechCheck = await runTechnicalDebugLoop({
-        bossBrief,
-        luiDesign,
-        initialTruncatedFiles: finalSummary.truncFiles,
+        initialTruncatedFiles: danFix.truncatedFiles,
         maxFixAttempts: MAX_POST_REVIEW_DEBUG_ATTEMPTS,
-        label: 'דיבאג סופי אחרי הכרעת הבוס'
+        label: 'דיבאג חוזר אחרי תיקוני דן'
       });
 
-      if (!finalTechCheck.ok) {
+      if (!postFixCheck.ok) {
         writeWorkSummary(false);
-        console.error('Failed technical verification after Boss final fix.');
+        console.error('Failed technical verification after consolidated fixes.');
         process.exit(1);
+      }
+
+      // 5C. Lui closeout verification locked strictly to fixed items
+      closeout = await runLuiCloseoutVerify(bossBrief, punchListReview.punchList, danFix.fixedItemIds, danFix);
+    }
+
+    const needsBoss = danFix.disputedItems.length > 0 || !closeout.allResolved || closeout.regressionFound;
+
+    if (!needsBoss) {
+      logEvent('**🤝 הסכמה:** כל הסעיפים ברשימת הליקויים המרוכזת נסגרו ואומתו — עוברים להעלאה לאתר!');
+    } else {
+      // 6. Boss breaks the tie ONLY on real disputes, still-open items, or regression
+      const ruling = await runBossTieBreaker(bossBrief, {
+        disputedItems: danFix.disputedItems,
+        stillOpenItems: closeout.stillOpenItems,
+        regressionFound: closeout.regressionFound,
+        regressionNote: closeout.regressionNote,
+        lastVisualSummary: closeout.visualSummary || punchListReview.visualSummary,
+        danReply: danFix.reply
+      });
+
+      if (ruling.decision === 'FINAL_FIX') {
+        const targetFiles = ruling.filesToModify.length > 0 ? ruling.filesToModify : ['style.css', 'app.js'];
+        const finalOrder = buildDanWriteOrder(bossBrief, targetFiles);
+        const finalResults = await runDanFileByFile(finalOrder, {
+          bossBrief,
+          luiDesign,
+          reason: 'boss-final-fix',
+          extraContext: 'BOSS FINAL RULING INSTRUCTIONS:\n' + ruling.finalInstructions + '\nReason: ' + ruling.reason,
+          allowNoChanges: true
+        });
+        const finalSummary = summarizeDanWrites(finalResults);
+        logEvent('**💻 דן (ביצוע הכרעת הבוס · ' + finalSummary.modelsSummary + '):** עדכן את ' + finalSummary.fileList + (finalSummary.extras.length ? ' (' + finalSummary.extras.join(', ') + ')' : '') + '.');
+
+        const finalTechCheck = await runTechnicalDebugLoop({
+          bossBrief,
+          luiDesign,
+          initialTruncatedFiles: finalSummary.truncFiles,
+          maxFixAttempts: MAX_POST_REVIEW_DEBUG_ATTEMPTS,
+          label: 'דיבאג סופי אחרי הכרעת הבוס'
+        });
+
+        if (!finalTechCheck.ok) {
+          writeWorkSummary(false);
+          console.error('Failed technical verification after Boss final fix.');
+          process.exit(1);
+        }
       }
     }
   }
