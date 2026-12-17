@@ -1,0 +1,198 @@
+name: AI Coder Agent & Auto Deploy
+
+on:
+  issues:
+    types: [opened, labeled]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  issues: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  code-and-build:
+    name: Build & Verify App
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      should_run: ${{ steps.ctx.outputs.should_run }}
+      head_sha: ${{ steps.commit.outputs.head_sha }}
+    if: >
+      (github.event_name == 'issues' && (
+        (github.event.action == 'opened' && contains(github.event.issue.labels.*.name, 'ai-code')) ||
+        (github.event.action == 'labeled' && github.event.label.name == 'ai-code')
+      )) ||
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request && (startsWith(github.event.comment.body, '/update') || startsWith(github.event.comment.body, '/fix')))
+
+    steps:
+      - name: Prepare Issue Context
+        id: ctx
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue = context.payload.issue;
+            const comment = context.payload.comment;
+            let shouldRun = true;
+
+            if (context.eventName === 'issue_comment') {
+              const trimmed = (comment?.body || '').trim();
+              shouldRun = /^\/(?:update|fix)(?:\s|$)/i.test(trimmed);
+            }
+
+            core.setOutput('should_run', shouldRun ? 'true' : 'false');
+            if (!shouldRun) {
+              core.notice('Skipping run: comment does not match /update or /fix command boundary.');
+              return;
+            }
+
+            let fullBody = issue.body || '';
+            if (comment && comment.body) {
+              fullBody += `\n\n=== FOLLOW-UP INSTRUCTION ===\n${comment.body}`;
+            }
+            core.exportVariable('ISSUE_NUMBER', String(issue.number || ''));
+            core.exportVariable('ISSUE_TITLE', issue.title || '');
+            core.exportVariable('ISSUE_BODY', fullBody);
+
+      - name: Checkout repository
+        if: steps.ctx.outputs.should_run == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        if: steps.ctx.outputs.should_run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache Playwright Browsers
+        if: steps.ctx.outputs.should_run == 'true'
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-chromium
+
+      - name: Install dependencies & Playwright
+        if: steps.ctx.outputs.should_run == 'true'
+        run: |
+          if [ -f package.json ]; then
+            npm install
+          else
+            npm init -y
+            npm install playwright
+            touch .temp-pkg
+          fi
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright install chromium
+          fi
+          npx playwright install-deps chromium
+
+      - name: Run AI Agent
+        if: steps.ctx.outputs.should_run == 'true'
+        env:
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+        run: node .github/scripts/agent.mjs
+
+      - name: Cleanup Temporary Node Modules
+        if: always() && steps.ctx.outputs.should_run == 'true'
+        run: |
+          rm -rf node_modules
+          if [ -f .temp-pkg ]; then
+            rm -f package.json package-lock.json .temp-pkg
+          fi
+
+      - name: Post Failure Summary to Issue
+        if: failure() && steps.ctx.outputs.should_run == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (fs.existsSync('build-log.md')) {
+              const summary = fs.readFileSync('build-log.md', 'utf8');
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.issue.number,
+                body: summary
+              });
+            }
+
+      - name: Commit & Push Generated Files
+        id: commit
+        if: steps.ctx.outputs.should_run == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "🤖 AI Build: #${{ github.event.issue.number }}"
+            git pull --rebase -X theirs origin main
+            git push
+          fi
+          echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Pages
+        if: steps.ctx.outputs.should_run == 'true'
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages Artifact
+        if: steps.ctx.outputs.should_run == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '.'
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: code-and-build
+    if: needs.code-and-build.result == 'success' && needs.code-and-build.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      - name: Checkout latest build log
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.code-and-build.outputs.head_sha || github.ref_name }}
+
+      - name: Post Live Link & Screenshot to Issue
+        uses: actions/github-script@v7
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+          BUILD_SHA: ${{ needs.code-and-build.outputs.head_sha }}
+        with:
+          script: |
+            const fs = require('fs');
+            const summary = fs.existsSync('build-log.md') ? fs.readFileSync('build-log.md', 'utf8') : '';
+            const pageUrl = process.env.PAGE_URL || '';
+            const branch = process.env.GITHUB_REF_NAME || 'main';
+            const imgRef = process.env.BUILD_SHA || branch;
+            const runId = process.env.GITHUB_RUN_ID || Date.now();
+            const imgUrl = `https://raw.githubusercontent.com/${context.repo.owner}/${context.repo.repo}/${imgRef}/preview.png?v=${runId}`;
+
+            const parts = [summary.trim()];
+            if (pageUrl) {
+              parts.push(`🌐 **קישור חי לאפליקציה:** ${pageUrl}`);
+            }
+            if (fs.existsSync('preview.png')) {
+              parts.push(`📱 **תצוגה מקדימה במובייל:**\n\n![Mobile Preview](${imgUrl})`);
+            }
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.issue.number,
+              body: parts.filter(Boolean).join('\n\n')
+            });
