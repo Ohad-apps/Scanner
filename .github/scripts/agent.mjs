@@ -32,7 +32,9 @@ const MAX_CONTINUATIONS = 2;
 const MAX_RATE_LIMIT_RETRIES = 3;
 const MAX_ALIGNMENT_ATTEMPTS = 2;
 const MAX_TECH_DEBUG_ATTEMPTS = 3;
+const MAX_TECH_DEBUG_BONUS_ROUNDS = 2;
 const MAX_POST_REVIEW_DEBUG_ATTEMPTS = 2;
+const MAX_CONTRACT_FILES = 5;
 const MAX_CONTROL_TESTS = 18;
 
 const FAST_NANO_MODEL = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
@@ -82,6 +84,7 @@ const noDataRegex = /\b(no\s+data\.json|without\s+(?:any\s+)?(?:external\s+)?jso
 const explicitlyNoData = noDataRegex.test(followUpMatch ? cleanFollowUpCmd : issueText);
 const explicitDataRequest = !explicitlyNoData && /\b(data\.json|quiz\s+bank|flashcards?\s+deck|trivia\s+database)\b|מאגר\s+שאלות|מאגר\s+כרטיסיות/i.test(followUpMatch ? cleanFollowUpCmd : issueText);
 const regexExpectsJoystick = /\b(joystick|thumbstick|virtual\s*stick)\b|ג'ויסטיק|גויסטיק/i.test(issueText);
+const explicitPwaRequest = /\b(pwa|service\s*worker|sw\.js|offline\s+(?:mode|support|app|first)|installable)\b|אופליין|שירות\s+וורקר|התקנה\s+למסך\s+הבית/i.test(followUpMatch ? cleanFollowUpCmd : issueText);
 
 const workLog = [];
 let summaryFinalized = false;
@@ -1556,7 +1559,7 @@ async function runParallelProposals(bossBrief) {
     '',
     INFRA_RULES,
     '',
-    'Propose lean, modular files (split heavy math/algorithms like perspective warping or state engines into a focused helper `.js` module imported via ES modules so `app.js` stays crisp and easy to patch).',
+    'Propose lean, modular files — MAXIMUM ' + MAX_CONTRACT_FILES + ' files total (`index.html`, `style.css`, `app.js`, plus at most 2 focused helper `.js` modules; `data.json` only if requested). DO NOT propose `sw.js` or a Service Worker unless the user explicitly asked for PWA/offline support.',
     'Specify exact DOM IDs, separate `<input type="file">` elements (gallery without `capture` vs camera with `capture="environment"` when both are needed), how realistic demo rendering avoids 404/bloat, and how every button maps to real logic without silent error swallowing.',
     '',
     'Output ONLY a valid JSON object (team notes in Hebrew, IDs/code names in English):',
@@ -1671,12 +1674,31 @@ function normalizeMasterContract(rawParsed, bossBrief, luiProposal, danProposal)
   const parsed = rawParsed || {};
 
   // Build file list with guaranteed core ownership: Lui owns style.css, Dan owns HTML/JS/extra
+  // Enforce a hard cap of MAX_CONTRACT_FILES (core 3 + up to 2 helper modules; data.json exempt if requested)
+  // and omit sw.js / service-worker.js unless PWA/offline was explicitly requested.
+  const maxHelperModules = Math.max(0, MAX_CONTRACT_FILES - 3);
+  const droppedExtraFiles = [];
   const fileMap = new Map();
+  const countHelperModules = () => {
+    let count = 0;
+    for (const key of fileMap.keys()) {
+      if (!CORE_FILES.has(key) && key !== 'data.json') count++;
+    }
+    return count;
+  };
   const addFile = (rawPath, defaultOwner, defaultPurpose, exportsArr = []) => {
     const fp = normalizeFileName(rawPath);
     if (!isAllowedFile(fp)) return;
     if (fp === 'data.json' && !bossBrief.shouldModifyData) return;
+    if (!explicitPwaRequest && /^(?:sw|service-worker)\.js$/i.test(fp)) {
+      droppedExtraFiles.push(fp + ' (no PWA/offline request)');
+      return;
+    }
     if (!fileMap.has(fp)) {
+      if (!CORE_FILES.has(fp) && fp !== 'data.json' && countHelperModules() >= maxHelperModules) {
+        droppedExtraFiles.push(fp + ' (over ' + MAX_CONTRACT_FILES + '-file cap)');
+        return;
+      }
       fileMap.set(fp, {
         path: fp,
         owner: fp === 'style.css' ? 'lui' : defaultOwner,
@@ -1706,7 +1728,12 @@ function normalizeMasterContract(rawParsed, bossBrief, luiProposal, danProposal)
     addFile('data.json', 'dan', 'Structured app dataset');
   }
 
+  if (droppedExtraFiles.length > 0) {
+    console.log('✂️ [Contract Cap] Trimmed extra file(s): ' + droppedExtraFiles.join(', '));
+  }
+
   const files = [...fileMap.values()];
+  const allowedFileNames = new Set(files.map(f => f.path));
   const requiredIds = Array.isArray(parsed.requiredIds)
     ? parsed.requiredIds
         .map(it => ({
@@ -1742,7 +1769,7 @@ function normalizeMasterContract(rawParsed, bossBrief, luiProposal, danProposal)
           file: normalizeFileName(m?.file || ''),
           exports: Array.isArray(m?.exports) ? m.exports.map(String).filter(Boolean) : []
         }))
-        .filter(m => m.file && isAllowedFile(m.file) && m.exports.length > 0)
+        .filter(m => m.file && allowedFileNames.has(m.file) && m.exports.length > 0)
     : [];
 
   const fileInputs = Array.isArray(parsed.fileInputs)
@@ -1820,7 +1847,11 @@ async function runBossMasterContract(bossBrief, luiProposal, danProposal, luiRev
     '',
     CRAFT_STANDARDS,
     '',
-    'OWNERSHIP RULE:',
+    'FILE BUDGET & OWNERSHIP RULES:',
+    '- HARD CAP: Output AT MOST ' + MAX_CONTRACT_FILES + ' files total: `index.html`, `style.css`, `app.js`, plus at most 2 logical helper `.js` modules (and `data.json` only when `needsDataJson` is true). Consolidate related logic instead of fragmenting into 6-9 tiny files — too many files bloat debug context and cause mismatches.',
+    explicitPwaRequest
+      ? '- PWA/offline was requested explicitly; `sw.js` is permitted only with relative subpath-safe paths.'
+      : '- DO NOT include `sw.js` or any Service Worker — it is unnecessary and breaks GitHub Pages subpath caching unless the user explicitly asks for PWA/offline.',
     '- `style.css` MUST have `"owner": "lui"`.',
     '- `index.html`, `app.js`, and any extra `.js`/`.json`/`.svg` modules MUST have `"owner": "dan"`.',
     '- Every ID, CSS variable, state class, ES module export, and file input listed below will be AUTOMATICALLY VERIFIED by a strict Node checker immediately after parallel generation!',
@@ -1979,7 +2010,7 @@ async function generateContractFile(fileSpec, { bossBrief, contract, reason = 'p
   const result = await callModelWithAutoContinue(prompt, modelsOrder, {
     maxTokens: DEFAULT_MAX_TOKENS,
     enableThinking: true,
-    reasoningEffort: 'medium',
+    reasoningEffort: reason === 'debug-fallback' ? 'low' : 'medium',
     tag: roleTag,
     allowAutoContinue: true,
     checkUnclosedFile: true,
@@ -2611,10 +2642,20 @@ async function verifyTechnical(bossBrief, contract) {
     });
     const page = await context.newPage();
     const errors = [];
+    const pendingErrorTasks = [];
+
+    const formatLocationUrl = (rawUrl) => {
+      if (!rawUrl) return '';
+      return String(rawUrl)
+        .replace(/^https?:\/\/[^/]+\/app-preview\//i, '')
+        .replace(/^https?:\/\/[^/]+\//i, '');
+    };
 
     page.on('pageerror', err => {
-      const stackFirstLine = (err.stack || '').split('\n').slice(0, 3).join(' | ');
-      errors.push('PageError: ' + (stackFirstLine || err.message));
+      const stackLines = (err.stack || '').split('\n').slice(0, 6).join(' | ');
+      if (errors.length < 8) {
+        errors.push('PageError: ' + (stackLines || err.message).slice(0, 1200));
+      }
     });
     page.on('console', msg => {
       if (msg.type() !== 'error') return;
@@ -2622,7 +2663,57 @@ async function verifyTechnical(bossBrief, contract) {
       // Ignore harmless external font/CDN or favicon offline failures in headless CI
       if (/favicon\.ico|fonts\.googleapis\.com|fonts\.gstatic\.com|net::ERR_INTERNET_DISCONNECTED/i.test(txt)) return;
       if (/Failed to load resource.*https?:\/\/(?!localhost)/i.test(txt)) return;
-      errors.push('ConsoleError: ' + txt.slice(0, 220));
+      if (errors.length >= 8) return;
+
+      const loc = msg.location() || {};
+      const locFile = formatLocationUrl(loc.url || '');
+      const hasLine = typeof loc.lineNumber === 'number' && loc.lineNumber >= 0;
+      const hasCol = typeof loc.columnNumber === 'number' && loc.columnNumber >= 0;
+      const locStr = locFile
+        ? locFile + (hasLine ? ':' + (loc.lineNumber + 1) + (hasCol ? ':' + (loc.columnNumber + 1) : '') : '')
+        : '';
+
+      const errIdx = errors.length;
+      const baseMsg = 'ConsoleError: ' + txt.slice(0, 800) + (locStr ? ' [at ' + locStr + ']' : '');
+      errors.push(baseMsg);
+
+      const args = msg.args();
+      if (args && args.length > 0) {
+        const task = (async () => {
+          const stackParts = [];
+          for (let aIdx = 0; aIdx < args.length; aIdx++) {
+            const arg = args[aIdx];
+            try {
+              if (aIdx >= 4) continue;
+              let timer;
+              const extracted = await Promise.race([
+                arg.evaluate(v => {
+                  if (v instanceof Error) {
+                    return String(v.stack || (v.name + ': ' + v.message));
+                  }
+                  if (v && typeof v === 'object' && typeof v.stack === 'string') {
+                    return v.stack;
+                  }
+                  return '';
+                }),
+                new Promise(resolve => { timer = setTimeout(() => resolve(''), 400); })
+              ]).finally(() => clearTimeout(timer));
+              if (extracted) {
+                const compactStack = extracted.split('\n').slice(0, 6).join(' | ').slice(0, 700);
+                stackParts.push(compactStack);
+              }
+            } catch (_) {
+              // Ignore handles invalidated by navigation/close
+            } finally {
+              await arg.dispose().catch(() => {});
+            }
+          }
+          if (stackParts.length > 0) {
+            errors[errIdx] = baseMsg + ' | Stack: ' + stackParts.join(' || ');
+          }
+        })();
+        pendingErrorTasks.push(task);
+      }
     });
     page.on('response', res => {
       const url = res.url();
@@ -2731,8 +2822,11 @@ async function verifyTechnical(bossBrief, contract) {
       if (layoutIssues.clipped.length > 0) {
         throw new Error('Clipped Button Bug (' + contextLabel + '): ' + layoutIssues.clipped.slice(0, 3).join(' | '));
       }
+      if (pendingErrorTasks.length > 0) {
+        await Promise.allSettled(pendingErrorTasks.splice(0, pendingErrorTasks.length));
+      }
       if (errors.length > 0) {
-        throw new Error('Runtime errors (' + contextLabel + '): ' + errors.join(' | '));
+        throw new Error('Runtime errors (' + contextLabel + '): ' + errors.slice(0, 4).join(' | '));
       }
     };
 
@@ -2944,10 +3038,35 @@ function formatDebugFilesContext(filesObj, errorMsg, includeDataJson = true) {
   return entries.length > 0 ? entries.join('\n\n') : '(No files)';
 }
 
+function computeErrorSignature(rawMsg) {
+  return String(rawMsg || '')
+    .toLowerCase()
+    .replace(/https?:\/\/[^\s)]+/g, '<url>')
+    .replace(/:\d+(?::\d+)?/g, ':<n>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180);
+}
+
+function rotateModelsForRetry(baseModels, repeatCount) {
+  if (repeatCount <= 0 || baseModels.length <= 1) return [...baseModels];
+  const tail = baseModels.filter(m => m === FAST_NANO_MODEL);
+  const head = baseModels.filter(m => m !== FAST_NANO_MODEL);
+  if (head.length <= 1) return [...baseModels];
+  const shift = repeatCount % head.length;
+  return [...head.slice(shift), ...head.slice(0, shift), ...tail];
+}
+
 async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFiles = [], maxFixAttempts = MAX_TECH_DEBUG_ATTEMPTS, label = 'דיבאג טכני (Playwright)' }) {
   let pendingTruncated = [...initialTruncatedFiles];
+  const hardMaxAttempts = maxFixAttempts + MAX_TECH_DEBUG_BONUS_ROUNDS;
+  let allowedFixAttempts = maxFixAttempts;
+  let bonusRoundsGranted = 0;
+  let prevSignature = '';
+  let repeatCount = 0;
+  let lastModifiedFiles = [];
 
-  for (let fixRound = 0; fixRound <= maxFixAttempts; fixRound++) {
+  for (let fixRound = 0; fixRound <= allowedFixAttempts; fixRound++) {
     try {
       if (pendingTruncated.length > 0) {
         const list = pendingTruncated.join(', ');
@@ -2961,11 +3080,32 @@ async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFile
       return { ok: true, verify };
     } catch (err) {
       const hebrewErr = translateErrorToHebrew(err.message);
-      console.error('❌ [' + label + '] Attempt ' + (fixRound + 1) + ' failed: ' + err.message);
-      logEvent('**🧪 ' + label + ' (סבב ' + (fixRound + 1) + '):** נמצאה תקלה — *' + hebrewErr + '*');
+      const isTruncationErr = /truncated/i.test(err.message);
+      const currentSig = isTruncationErr ? '' : computeErrorSignature(err.message);
+      const isRepeat = Boolean(currentSig && prevSignature && currentSig === prevSignature);
+      const isProgress = Boolean(currentSig && prevSignature && currentSig !== prevSignature);
 
-      if (fixRound >= maxFixAttempts) {
+      if (isRepeat) {
+        repeatCount++;
+      } else if (currentSig) {
+        repeatCount = 0;
+        if (isProgress && bonusRoundsGranted < MAX_TECH_DEBUG_BONUS_ROUNDS && allowedFixAttempts < hardMaxAttempts) {
+          bonusRoundsGranted++;
+          allowedFixAttempts++;
+          console.log('🎯 [' + label + '] Progress detected (new error signature) — granting bonus fix round ' + bonusRoundsGranted + '/' + MAX_TECH_DEBUG_BONUS_ROUNDS + ' (budget now ' + allowedFixAttempts + ').');
+          logEvent('**🎯 התקדמות בדיבאג:** השגיאה הקודמת נפתרה ועברנו לשגיאה חדשה — נוסף סבב בונוס (`' + bonusRoundsGranted + '/' + MAX_TECH_DEBUG_BONUS_ROUNDS + '`).');
+        }
+      }
+
+      console.error('❌ [' + label + '] Attempt ' + (fixRound + 1) + ' failed: ' + err.message);
+      logEvent('**🧪 ' + label + ' (סבב ' + (fixRound + 1) + '):** נמצאה תקלה — *' + hebrewErr + '*' + (isRepeat ? ' *(שגיאה חוזרת #' + repeatCount + ' — מחליף מודל)*' : ''));
+
+      if (fixRound >= allowedFixAttempts) {
         return { ok: false, error: err.message };
+      }
+
+      if (currentSig) {
+        prevSignature = currentSig;
       }
 
       const missingCore = [...CORE_FILES].filter(f => !fs.existsSync(f));
@@ -2987,12 +3127,16 @@ async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFile
 
       const latestFiles = getRepoFiles();
       const errorTargets = extractErrorTargetFiles(err.message, latestFiles);
+      const fixModelsOrder = rotateModelsForRetry(DAN_CODE_MODELS, repeatCount);
       const fixPrompt = [
         'You are "דן" (dan). Strict technical verification failed on the app.',
         '',
         'FAILURE DETAILS:',
         err.message,
         errorTargets.length > 0 ? 'LIKELY TARGET FILE(S): ' + errorTargets.join(', ') : '',
+        isRepeat
+          ? 'WARNING — REPEATED FAILURE (repeat #' + repeatCount + '): The previous patch attempt (modified: ' + (lastModifiedFiles.join(', ') || 'none') + ') did NOT resolve this exact error! Do NOT repeat the same partial tweak — trace the full root cause across helper modules, async/await return types, canvas/drawImage input types, and caller/callee signatures.'
+          : '',
         '',
         'Current repository files:',
         formatDebugFilesContext(latestFiles, err.message, bossBrief.shouldModifyData),
@@ -3014,11 +3158,11 @@ async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFile
         '- Only output full <file path="filename">...</file> if a SEARCH/REPLACE patch cannot express the fix.'
       ].filter(Boolean).join('\n');
 
-      console.log('🔧 [Dan] Patching technical bug (attempt ' + (fixRound + 1) + '/' + maxFixAttempts + ')...');
-      const fixRes = await callModelWithAutoContinue(fixPrompt, DAN_CODE_MODELS, {
+      console.log('🔧 [Dan] Patching technical bug (attempt ' + (fixRound + 1) + '/' + allowedFixAttempts + (isRepeat ? ', rotated model -> ' + shortModelName(fixModelsOrder[0]) : '') + ')...');
+      const fixRes = await callModelWithAutoContinue(fixPrompt, fixModelsOrder, {
         maxTokens: DEFAULT_MAX_TOKENS,
         enableThinking: true,
-        reasoningEffort: 'medium',
+        reasoningEffort: 'low',
         tag: 'Dan-Debug-' + (fixRound + 1),
         allowAutoContinue: true,
         checkUnclosedFile: true,
@@ -3054,6 +3198,7 @@ async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFile
         if (single.truncated) pendingTruncated.push(rf);
       }
 
+      lastModifiedFiles = [...applied.allModified];
       const fileSummary = applied.allModified.length > 0 ? applied.allModified.map(f => '`' + f + '`').join(', ') : 'ללא שינוי';
       const hunkNote = applied.hunksApplied > 0 ? ' · ' + applied.hunksApplied + ' patch hunks' : '';
       const contNote = fixRes.continuationsUsed > 0 ? ' · ' + fixRes.continuationsUsed + ' auto-continue' : '';
