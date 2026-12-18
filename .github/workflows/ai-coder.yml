@@ -6,14 +6,13 @@ on:
   issue_comment:
     types: [created]
 
-permissions:
-  contents: write
-  issues: write
-  pages: write
-  id-token: write
+# Least-privilege default; each job explicitly requests only what it needs
+permissions: {}
 
+# Only authorized ai-code / /update / /fix runs share the "pages" queue.
+# Unrelated or unauthorized comments get isolated noop groups so they never displace a pending build.
 concurrency:
-  group: "pages"
+  group: ${{ ((github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'ai-code') || (github.event_name == 'issue_comment' && !github.event.issue.pull_request && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (startsWith(github.event.comment.body, '/update') || startsWith(github.event.comment.body, '/fix')))) && 'pages' || format('noop-{0}', github.run_id) }}
   cancel-in-progress: false
 
 jobs:
@@ -21,31 +20,61 @@ jobs:
     name: Build & Verify App
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
+      issues: write
+      pages: write
+      id-token: write
     outputs:
       should_run: ${{ steps.ctx.outputs.should_run }}
       head_sha: ${{ steps.commit.outputs.head_sha }}
     if: >
       (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'ai-code') ||
-      (github.event_name == 'issue_comment' && !github.event.issue.pull_request && (startsWith(github.event.comment.body, '/update') || startsWith(github.event.comment.body, '/fix')))
+      (github.event_name == 'issue_comment' && !github.event.issue.pull_request && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) && (startsWith(github.event.comment.body, '/update') || startsWith(github.event.comment.body, '/fix')))
 
     steps:
-      - name: Prepare Issue Context
+      - name: Prepare & Authorize Issue Context
         id: ctx
         uses: actions/github-script@v7
         with:
           script: |
             const issue = context.payload.issue;
             const comment = context.payload.comment;
-            let shouldRun = true;
+
+            if (!issue || issue.pull_request) {
+              core.setOutput('should_run', 'false');
+              core.notice('Skipping run: target is missing or is a pull request.');
+              return;
+            }
 
             if (context.eventName === 'issue_comment') {
               const trimmed = (comment?.body || '').trim();
-              shouldRun = /^\/(?:update|fix)(?:\s|$)/i.test(trimmed);
+              if (!/^\/(?:update|fix)(?:\s|$)/i.test(trimmed)) {
+                core.setOutput('should_run', 'false');
+                core.notice('Skipping run: comment does not match /update or /fix command boundary.');
+                return;
+              }
             }
 
-            core.setOutput('should_run', shouldRun ? 'true' : 'false');
-            if (!shouldRun) {
-              core.notice('Skipping run: comment does not match /update or /fix command boundary.');
+            // Authoritative server-side permission check (fails closed)
+            const actor = context.payload.sender?.login || context.actor;
+            let permission = 'none';
+            try {
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                username: actor
+              });
+              permission = data?.permission || 'none';
+            } catch (err) {
+              core.warning(`Permission lookup failed for "${actor}": ${err.message}`);
+              core.setOutput('should_run', 'false');
+              return;
+            }
+
+            if (!['admin', 'write'].includes(permission)) {
+              core.warning(`Unauthorized trigger ignored: "${actor}" has permission "${permission}" (requires write or admin).`);
+              core.setOutput('should_run', 'false');
               return;
             }
 
@@ -53,6 +82,8 @@ jobs:
             if (comment && comment.body) {
               fullBody += `\n\n=== FOLLOW-UP INSTRUCTION ===\n${comment.body}`;
             }
+
+            core.setOutput('should_run', 'true');
             core.exportVariable('ISSUE_NUMBER', String(issue.number || ''));
             core.exportVariable('ISSUE_TITLE', issue.title || '');
             core.exportVariable('ISSUE_BODY', fullBody);
@@ -62,6 +93,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
         if: steps.ctx.outputs.should_run == 'true'
@@ -69,39 +101,86 @@ jobs:
         with:
           node-version: '22'
 
+      - name: Verify Agent Script
+        if: steps.ctx.outputs.should_run == 'true'
+        run: |
+          if [ ! -f .github/scripts/agent.mjs ]; then
+            echo "::error::Missing .github/scripts/agent.mjs"
+            exit 1
+          fi
+          node --check .github/scripts/agent.mjs
+
+      - name: Cache npm
+        if: steps.ctx.outputs.should_run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('package-lock.json', 'package.json') || 'no-pkg' }}
+          restore-keys: |
+            npm-${{ runner.os }}-
+
+      - name: Install Node Dependencies & Resolve Playwright Version
+        id: deps
+        if: steps.ctx.outputs.should_run == 'true'
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund --ignore-scripts
+          elif [ -f package.json ]; then
+            npm install --no-audit --no-fund --ignore-scripts
+          else
+            npm init -y > /dev/null
+            npm install --no-audit --no-fund --ignore-scripts playwright
+            touch .temp-pkg
+          fi
+
+          if [ ! -f node_modules/playwright/package.json ]; then
+            npm install --no-save --no-audit --no-fund --ignore-scripts playwright
+          fi
+
+          PW_VERSION="$(jq -r '.version' node_modules/playwright/package.json)"
+          if [ -z "$PW_VERSION" ] || [ "$PW_VERSION" = "null" ]; then
+            echo "::error::Failed to resolve installed Playwright version."
+            exit 1
+          fi
+          echo "pw_version=$PW_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved Playwright version: $PW_VERSION"
+
       - name: Cache Playwright Browsers
         if: steps.ctx.outputs.should_run == 'true'
         id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-chromium
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-chromium-${{ steps.deps.outputs.pw_version }}
 
-      - name: Install dependencies & Playwright
+      - name: Install Playwright Chromium & System Deps
         if: steps.ctx.outputs.should_run == 'true'
+        env:
+          CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
-          if [ -f package.json ]; then
-            npm install
+          if [ "$CACHE_HIT" != "true" ]; then
+            npx --no-install playwright install chromium
           else
-            npm init -y
-            npm install playwright
-            touch .temp-pkg
+            node --input-type=module -e "import fs from 'fs'; import { chromium } from 'playwright'; if (!fs.existsSync(chromium.executablePath())) process.exit(1);" \
+              || npx --no-install playwright install chromium
           fi
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-            npx playwright install chromium
-          fi
-          npx playwright install-deps chromium
+          npx --no-install playwright install-deps chromium
 
       - name: Run AI Agent
         if: steps.ctx.outputs.should_run == 'true'
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
-        run: node .github/scripts/agent.mjs
+        run: |
+          if [ -z "$NVIDIA_API_KEY" ]; then
+            echo "::error::Missing NVIDIA_API_KEY repository secret."
+            exit 1
+          fi
+          node .github/scripts/agent.mjs
 
-      - name: Cleanup Temporary Node Modules
+      - name: Cleanup Temporary Files
         if: always() && steps.ctx.outputs.should_run == 'true'
         run: |
-          rm -rf node_modules
+          rm -rf node_modules _site
           if [ -f .temp-pkg ]; then
             rm -f package.json package-lock.json .temp-pkg
           fi
@@ -109,32 +188,89 @@ jobs:
       - name: Post Failure Summary to Issue
         if: (failure() || cancelled()) && steps.ctx.outputs.should_run == 'true'
         uses: actions/github-script@v7
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
             const fs = require('fs');
-            if (fs.existsSync('build-log.md')) {
-              const summary = fs.readFileSync('build-log.md', 'utf8');
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.payload.issue.number,
-                body: summary
-              });
-            }
+            const runUrl = process.env.RUN_URL;
+            const rawSummary = fs.existsSync('build-log.md')
+              ? fs.readFileSync('build-log.md', 'utf8').trim()
+              : '';
+            const trimmedSummary = rawSummary.length > 60000
+              ? rawSummary.slice(0, 60000) + '\n\n...(קוצר עקב מגבלת אורך תגובה ב-GitHub)'
+              : rawSummary;
+
+            const body = trimmedSummary
+              ? `${trimmedSummary}\n\n🔗 [ללוג הריצה המלא ב-GitHub Actions](${runUrl})`
+              : `### ❌ הריצה נכשלה או בוטלה\n\nלא נוצר קובץ \`build-log.md\` (ייתכן שהתקלה קרתה לפני הרצת הסוכן או עקב חסר ב-\`NVIDIA_API_KEY\`).\n\n🔗 [ללוג הריצה המלא ב-GitHub Actions](${runUrl})`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.payload.issue.number,
+              body
+            });
 
       - name: Commit & Push Generated Files
         id: commit
         if: steps.ctx.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ISSUE_NUMBER: ${{ github.event.issue.number }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
+          if [ -n "$(git status --porcelain -- .github)" ]; then
+            echo "::error::Unexpected modifications detected inside .github/ — aborting commit for safety."
+            git status --short -- .github
+            exit 1
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -A
+
+          git add -A -- . ':!node_modules' ':!.temp-pkg' ':!_site' ':!.env' ':!.env.*'
           if ! git diff --cached --quiet; then
-            git commit -m "🤖 AI Build: #${{ github.event.issue.number }}"
-            git pull --rebase -X theirs origin main
-            git push
+            git commit -m "🤖 AI Build: #${BUILD_ISSUE_NUMBER}"
+            export GIT_TERMINAL_PROMPT=0
+            export GIT_CONFIG_COUNT=2
+            export GIT_CONFIG_KEY_0="credential.helper"
+            export GIT_CONFIG_VALUE_0=""
+            export GIT_CONFIG_KEY_1="credential.helper"
+            export GIT_CONFIG_VALUE_1='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+            git pull --rebase origin "$DEFAULT_BRANCH"
+            git push origin "HEAD:$DEFAULT_BRANCH"
           fi
           echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Stage Clean Pages Site
+        if: steps.ctx.outputs.should_run == 'true'
+        run: |
+          STAGE_DIR="$(mktemp -d "$RUNNER_TEMP/pages-site.XXXXXX")"
+          tar -cf - \
+            --exclude='./.git' \
+            --exclude='./.github' \
+            --exclude='./node_modules' \
+            --exclude='./_site' \
+            --exclude='./.temp-pkg' \
+            --exclude='./.env' \
+            --exclude='./.env.*' \
+            --exclude='./build-log.md' \
+            --exclude='./preview.png' \
+            --exclude='./agent.mjs' \
+            --exclude='./package.json' \
+            --exclude='./package-lock.json' \
+            --exclude='./README.md' \
+            --exclude='./.*' \
+            . | tar -xf - -C "$STAGE_DIR"
+
+          rm -rf _site
+          mv "$STAGE_DIR" _site
+
+          if [ ! -f _site/index.html ]; then
+            echo "::error::Staged _site/index.html is missing — aborting Pages upload."
+            exit 1
+          fi
 
       - name: Setup Pages
         if: steps.ctx.outputs.should_run == 'true'
@@ -144,13 +280,20 @@ jobs:
         if: steps.ctx.outputs.should_run == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
-          path: '.'
+          path: '_site'
+          retention-days: 1
 
   deploy:
     name: Deploy to GitHub Pages
     needs: code-and-build
     if: needs.code-and-build.result == 'success' && needs.code-and-build.outputs.should_run == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -162,29 +305,43 @@ jobs:
       - name: Checkout latest build log
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.code-and-build.outputs.head_sha || github.ref_name }}
+          ref: ${{ needs.code-and-build.outputs.head_sha || github.event.repository.default_branch }}
+          persist-credentials: false
 
       - name: Post Live Link & Screenshot to Issue
         uses: actions/github-script@v7
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
           BUILD_SHA: ${{ needs.code-and-build.outputs.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
             const fs = require('fs');
-            const summary = fs.existsSync('build-log.md') ? fs.readFileSync('build-log.md', 'utf8') : '';
+            const rawSummary = fs.existsSync('build-log.md') ? fs.readFileSync('build-log.md', 'utf8').trim() : '';
+            const summary = rawSummary.length > 60000
+              ? rawSummary.slice(0, 60000) + '\n\n...(קוצר עקב מגבלת אורך תגובה ב-GitHub)'
+              : rawSummary;
             const pageUrl = process.env.PAGE_URL || '';
-            const branch = process.env.GITHUB_REF_NAME || 'main';
+            const runUrl = process.env.RUN_URL || '';
+            const isPrivate = Boolean(context.payload.repository?.private);
+            const branch = context.payload.repository?.default_branch || 'main';
             const imgRef = process.env.BUILD_SHA || branch;
             const runId = process.env.GITHUB_RUN_ID || Date.now();
             const imgUrl = `https://raw.githubusercontent.com/${context.repo.owner}/${context.repo.repo}/${imgRef}/preview.png?v=${runId}`;
 
-            const parts = [summary.trim()];
+            const parts = [summary];
             if (pageUrl) {
               parts.push(`🌐 **קישור חי לאפליקציה:** ${pageUrl}`);
             }
             if (fs.existsSync('preview.png')) {
-              parts.push(`📱 **תצוגה מקדימה במובייל:**\n\n![Mobile Preview](${imgUrl})`);
+              if (!isPrivate) {
+                parts.push(`📱 **תצוגה מקדימה במובייל:**\n\n![Mobile Preview](${imgUrl})`);
+              } else {
+                parts.push(`📱 **תצוגה מקדימה במובייל:** הקובץ \`preview.png\` נשמר במאגר (המאגר פרטי ולכן תצוגה ישירה מ-\`raw.githubusercontent.com\` הושמטה).`);
+              }
+            }
+            if (runUrl) {
+              parts.push(`🔗 [ללוג הריצה ב-GitHub Actions](${runUrl})`);
             }
 
             await github.rest.issues.createComment({
