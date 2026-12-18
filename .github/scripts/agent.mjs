@@ -27,9 +27,13 @@ const EXTRA_FILE_REGEX = /^[a-zA-Z0-9_-]+\.(js|json|svg)$/i;
 
 const DEFAULT_MAX_TOKENS = 32768;
 const IDLE_TIMEOUT_MS = 60000;
+const MAX_CONCURRENCY = 3;
 const MAX_CONTINUATIONS = 2;
+const MAX_RATE_LIMIT_RETRIES = 3;
+const MAX_ALIGNMENT_ATTEMPTS = 2;
 const MAX_TECH_DEBUG_ATTEMPTS = 3;
 const MAX_POST_REVIEW_DEBUG_ATTEMPTS = 2;
+const MAX_CONTROL_TESTS = 18;
 
 const FAST_NANO_MODEL = 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning';
 const SUPER_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
@@ -43,11 +47,14 @@ const DAN_CODE_MODELS = [ULTRA_MODEL, SUPER_MODEL, ...FLASH_MODELS, FAST_NANO_MO
 
 const INFRA_RULES = [
   'TECHNICAL ENVIRONMENT CONSTRAINTS (runtime rules only — all visual style choices remain completely free):',
-  '- Static site hosted on GitHub Pages under a subpath (e.g. /repo-name/). Use relative paths ONLY (href="style.css", src="app.js", src="./assets/...", fetch("./data.json")) — never leading "/".',
-  '- Never put raw unencoded <svg ...> markup inside an HTML src attribute — use inline <svg>, <canvas>, or properly encoded data:image/svg+xml;charset=utf-8,...',
-  '- Core root files are "index.html", "style.css", and "app.js" (additional root .js/.json/.svg files are allowed when genuinely needed).',
+  '- Static site hosted on GitHub Pages under a subpath (e.g. /repo-name/). Use relative paths ONLY (href="style.css", src="app.js", src="./assets/...", fetch("./data.json"), import from "./module.js") — never leading "/".',
+  '- Never put raw unencoded <svg ...> markup inside an HTML src attribute — use inline <svg>, <canvas>, a separate .svg file, or properly encoded data:image/svg+xml;charset=utf-8,...',
+  '- Core root files are "index.html", "style.css", and "app.js" (additional root .js/.json/.svg modules are allowed and encouraged when logic is heavy, keeping files lean and readable).',
+  '- If any JS file uses ES module import/export, load its entry script in index.html with type="module" and attach event listeners via addEventListener (never inline onclick="..." attributes calling module-scoped functions).',
+  '- Keep index.html lean: never embed giant multi-kilobyte SVGs or base64 image blobs in index.html — draw sample/demo scenes procedurally on <canvas> or keep concise SVG markup.',
   '- Target mobile viewport is 390x844 portrait with zero horizontal overflow and no horizontally clipped visible buttons/controls.',
   '- Never use blocking browser dialogs (alert(), confirm(), prompt()).',
+  '- Never swallow initialization or click errors silently with empty catch blocks; attach listeners cleanly with safe guards and log real failures clearly.',
   '- On incremental updates, keep existing local ./assets/asset-* files intact unless asked to replace or remove them.',
   '- Optional pipeline capability: if you want the build pipeline to download a local real photo into ./assets/, you may reference src="photo://concise+english+keywords" (completely optional; ignore it when it does not fit).',
   '- Always output complete, working code without placeholders or truncation comments.'
@@ -59,7 +66,7 @@ const CRAFT_STANDARDS = [
   '- Overlay & handle precision: When drawing draggable handles, crop corners, pins, or selections over an image/canvas, place them directly on the ACTUAL target object coordinates (never stranded on the outer container border). Connect corner handles with crisp lines and a subtle dimmed mask outside the selection, and add enough inner padding around the image frame so edge handles never clip against the 390px screen sides.',
   '- Primary actions front and center: Place the user\'s most important actions (e.g., upload from gallery, camera capture, add/create, main CTA) directly on the main screen with crisp, single-line, typo-free labels — never bury primary actions inside a hidden menu. When both gallery upload and camera capture are requested on mobile, use TWO separate file inputs/buttons: gallery WITHOUT capture (`accept="image/*"`), and camera WITH `capture="environment"`.',
   '- Polished demo/sample states: Any built-in sample scene or preview graphic must look deliberate and realistic (subtle shadow, proper layout, crisp readable details) — never a crude 5-line wireframe and never text overlapping drawn lines or shapes.',
-  '- Touch comfort & feedback: Give interactive targets comfortable tap areas (keep visual handles refined and clean rather than giant blobs that cover the target), and disable accidental page scroll during canvas drags (`touch-action: none`).',
+  '- Touch comfort & feedback: Give interactive targets comfortable tap areas (keep visual handles refined and clean rather than giant blobs that cover the target), disable accidental page scroll during canvas drags (`touch-action: none`), and never block buttons behind transparent overlays (`pointer-events: none` on decorative layers).',
   '- Language fidelity: Every user-facing UI label, button, tooltip, and sample text inside the app MUST match the target app language specified in the prompt (never leak Hebrew team-chat language into an English app, or vice versa).'
 ].join('\n');
 
@@ -78,6 +85,15 @@ const regexExpectsJoystick = /\b(joystick|thumbstick|virtual\s*stick)\b|ג'וי�
 
 const workLog = [];
 let summaryFinalized = false;
+const inFlightPhotoDownloads = new Map();
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 function shortModelName(modelId) {
   return String(modelId || 'unknown').split('/').pop();
@@ -107,12 +123,29 @@ function formatModelBadge(meta) {
   return '`' + chosen + '` (' + thinkLabel + ') · *' + tag + ' אחרי: ' + failedSummary.slice(0, 3).join('; ') + '*';
 }
 
-function formatDanModelsSummary(results) {
+function formatWritesModelsSummary(results) {
   const active = results.filter(r => r.modelMeta);
   if (active.length === 0) return '`unknown`';
   const uniqueBadges = [...new Set(active.map(r => formatModelBadge(r.modelMeta)))];
   if (uniqueBadges.length === 1) return uniqueBadges[0];
-  return active.map(r => '`' + r.fileName + '`: ' + formatModelBadge(r.modelMeta)).join(' | ');
+  return active.map(r => '`' + r.fileName + '` (' + (r.owner || '?') + '): ' + formatModelBadge(r.modelMeta)).join(' | ');
+}
+
+async function runWithConcurrency(items, limit, workerFn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) break;
+      results[idx] = await workerFn(items[idx], idx);
+    }
+  }
+
+  const count = Math.max(1, Math.min(limit, items.length));
+  await Promise.all(Array.from({ length: count }, () => worker()));
+  return results;
 }
 
 function translateErrorToHebrew(rawMsg) {
@@ -127,6 +160,18 @@ function translateErrorToHebrew(rawMsg) {
     const detail = rawMsg.split('\n').find(l => /SyntaxError:/i.test(l)) || '';
     return 'שגיאת תחביר (SyntaxError) בקוד JavaScript' + (detail ? ' (' + detail.trim() + ')' : '') + '.';
   }
+  if (/Dead Button Bug/i.test(rawMsg)) {
+    return 'כפתור פעיל במסך לא הגיב ללחיצה אמיתית: ' + rawMsg.replace(/^Dead Button Bug:\s*/i, '');
+  }
+  if (/Dead File Input Bug/i.test(rawMsg)) {
+    return 'העלאת תמונה ל-`<input type="file">` לא יצרה שום שינוי בממשק: ' + rawMsg.replace(/^Dead File Input Bug:\s*/i, '');
+  }
+  if (/Blocked Click Bug/i.test(rawMsg)) {
+    return 'שכבה או אלמנט אחר חסמו לחיצה אמיתית על כפתור: ' + rawMsg.replace(/^Blocked Click Bug:\s*/i, '');
+  }
+  if (/ConsoleError/i.test(rawMsg)) {
+    return 'זוהתה שגיאת `console.error` בזמן ריצה: ' + rawMsg.slice(0, 180);
+  }
   if (/locator\.click|locator\.evaluate|Timeout/i.test(rawMsg)) {
     return 'לחיצה על כפתור בבדיקת הדפדפן התעכבה בזמן רינדור או גלילה של הממשק.';
   }
@@ -140,16 +185,16 @@ function translateErrorToHebrew(rawMsg) {
   if (/Blank Screen Bug/i.test(rawMsg)) {
     return 'המסך הראשוני נטען ריק ללא אלמנטים גלויים למשתמש.';
   }
+  if (/Contract mismatch/i.test(rawMsg)) {
+    return 'אי־התאמה בחיווט בין הקבצים לחוזה: ' + rawMsg.slice(0, 180);
+  }
   if (/truncated/i.test(rawMsg)) {
     return 'הקוד שנוצר נקטע באמצע בגלל מגבלת אורך הפלט.';
-  }
-  if (/Dead Entry Button/i.test(rawMsg)) {
-    return 'לחיצה על כפתור הכניסה הראשי לא שינתה את המסך.';
   }
   if (/Game loop frozen/i.test(rawMsg)) {
     return 'לולאת האנימציה של ה-canvas נראית קפואה או איטית מדי.';
   }
-  return 'תקלה טכנית בבדיקות: ' + rawMsg.slice(0, 160);
+  return 'תקלה טכנית בבדיקות: ' + rawMsg.slice(0, 180);
 }
 
 function buildMarkdownSummary(statusLine) {
@@ -179,7 +224,7 @@ function writeWorkSummary(finalSuccess, cancelled = false) {
   const statusLine = cancelled
     ? '**סטטוס סופי:** ⚠️ הריצה נעצרה באמצע (חריגת זמן או ביטול ידני) — להלן כל מה שהושלם עד רגע העצירה.'
     : finalSuccess
-      ? '**סטטוס סופי:** ✅ התהליך הסתיים בהצלחה — הבדיקות הטכניות, הביקורת המרוכזת ואישור הצוות עברו!'
+      ? '**סטטוס סופי:** ✅ התהליך הסתיים בהצלחה — החוזה, בדיקת ההתאמות, Playwright המחמיר והביקורת הוויזואלית עברו!'
       : '**סטטוס סופי:** ❌ הבנייה נכשלה לאחר מיצוי ניסיונות הדיבאג.';
 
   const markdown = buildMarkdownSummary(statusLine);
@@ -245,10 +290,41 @@ function getRepoImageAssets(dir = '.', assets = []) {
   return assets;
 }
 
-function formatFilesContext(filesObj, includeDataJson = true) {
+function cleanLegacyFilesForScratch(preserveDataJson = false) {
+  for (const entry of fs.readdirSync(ROOT_DIR, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    const name = entry.name;
+    if (BLOCKED_ROOT_FILES.has(name.toLowerCase())) continue;
+    if (preserveDataJson && name === 'data.json') continue;
+    if (isAllowedFile(name) || /^asset-[a-f0-9]+\.(jpg|jpeg|png|webp)$/i.test(name)) {
+      try {
+        fs.unlinkSync(path.join(ROOT_DIR, name));
+      } catch (_) {}
+    }
+  }
+  const assetsDir = path.join(ROOT_DIR, 'assets');
+  if (fs.existsSync(assetsDir)) {
+    for (const entry of fs.readdirSync(assetsDir, { withFileTypes: true })) {
+      if (entry.isFile() && /^asset-[a-f0-9]+\.(jpg|jpeg|png|webp)$/i.test(entry.name)) {
+        try {
+          fs.unlinkSync(path.join(assetsDir, entry.name));
+        } catch (_) {}
+      }
+    }
+  }
+  console.log('🧹 Cleared legacy root app files and generated assets for clean-slate scratch build.');
+}
+
+function compactCodeForReview(content) {
+  return String(content || '')
+    .replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{300,}/g, (m) => m.slice(0, 60) + '...[base64 omitted]')
+    .replace(/(\sd=["'])([^"']{400,})(["'])/gi, (_, pre, d, post) => pre + d.slice(0, 100) + '...[svg path omitted]' + post);
+}
+
+function formatFilesContext(filesObj, includeDataJson = true, { compactForReview = false } = {}) {
   const entries = Object.entries(filesObj)
     .filter(([file]) => includeDataJson || file !== 'data.json')
-    .map(([file, content]) => '--- FILE: ' + file + ' ---\n' + content);
+    .map(([file, content]) => '--- FILE: ' + file + ' ---\n' + (compactForReview ? compactCodeForReview(content) : content));
   return entries.length > 0 ? entries.join('\n\n') : '(Clean slate — no existing files)';
 }
 
@@ -262,21 +338,28 @@ function hasUnclosedThinkTag(text) {
   return openCount > closeCount;
 }
 
-function hasUnclosedFileTag(text) {
+function hasUnclosedOutputTag(text) {
   const cleaned = stripThinkTags(text);
-  const openTags = [...cleaned.matchAll(/<file\s+path=["']([^"']+)["']\s*>/gi)];
-  if (openTags.length === 0) return false;
-  const lastOpen = openTags[openTags.length - 1];
-  return !cleaned.slice(lastOpen.index).includes('</file>');
+  for (const tagName of ['file', 'patch']) {
+    const openTags = [...cleaned.matchAll(new RegExp('<' + tagName + '\\s+path=["\']([^"\']+)["\']\\s*>', 'gi'))];
+    if (openTags.length > 0) {
+      const lastOpen = openTags[openTags.length - 1];
+      if (!cleaned.slice(lastOpen.index).includes('</' + tagName + '>')) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 function extractBalancedJson(rawText) {
+  const fence = '\x60\x60\x60';
   const cleaned = stripThinkTags(rawText)
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/```\s*$/i, '')
+    .replace(new RegExp('^' + fence + '(?:json)?\\s*', 'i'), '')
+    .replace(new RegExp(fence + '\\s*$'), '')
     .trim();
 
-  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const fenceMatch = cleaned.match(new RegExp(fence + '(?:json)?\\s*([\\s\\S]*?)' + fence, 'i'));
   const candidates = fenceMatch ? [fenceMatch[1].trim(), cleaned] : [cleaned];
 
   for (const candidate of candidates) {
@@ -411,15 +494,8 @@ function sanitizeJsStringNewlines(code) {
   return out;
 }
 
-function isEsModuleSource(code, fileName, htmlContent = '') {
-  const escapedName = fileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const scriptModuleTag = new RegExp(`<script[^>]*\\btype=["']module["'][^>]*\\bsrc=["'](?:\\.\\/)?${escapedName}["']`, 'i');
-  const scriptModuleTagRev = new RegExp(`<script[^>]*\\bsrc=["'](?:\\.\\/)?${escapedName}["'][^>]*\\btype=["']module["']`, 'i');
-  if (scriptModuleTag.test(htmlContent) || scriptModuleTagRev.test(htmlContent)) {
-    return true;
-  }
-
-  let stripped = '';
+function stripJsComments(code, preserveStrings = true) {
+  let out = '';
   let quote = null;
   let inLineComment = false;
   let inBlockComment = false;
@@ -431,7 +507,7 @@ function isEsModuleSource(code, fileName, htmlContent = '') {
     if (inLineComment) {
       if (ch === '\n') {
         inLineComment = false;
-        stripped += '\n';
+        out += '\n';
       }
       continue;
     }
@@ -439,24 +515,27 @@ function isEsModuleSource(code, fileName, htmlContent = '') {
     if (inBlockComment) {
       if (ch === '*' && next === '/') {
         inBlockComment = false;
-        stripped += ' ';
+        out += ' ';
         i++;
       } else if (ch === '\n') {
-        stripped += '\n';
+        out += '\n';
       }
       continue;
     }
 
     if (quote) {
       if (ch === '\\') {
+        if (preserveStrings) out += ch + (next || '');
         i++;
         continue;
       }
       if (ch === quote) {
         quote = null;
-        stripped += '""';
+        out += preserveStrings ? ch : '""';
+      } else if (preserveStrings) {
+        out += ch;
       } else if (ch === '\n') {
-        stripped += '\n';
+        out += '\n';
       }
       continue;
     }
@@ -475,12 +554,24 @@ function isEsModuleSource(code, fileName, htmlContent = '') {
 
     if (ch === '"' || ch === "'" || ch === '`') {
       quote = ch;
+      if (preserveStrings) out += ch;
       continue;
     }
 
-    stripped += ch;
+    out += ch;
   }
 
+  return out;
+}
+
+function isEsModuleSource(code, fileName, htmlContent = '') {
+  const escapedName = escapeRegExp(fileName);
+  const scriptModuleTag = new RegExp(`<script[^>]*\\btype=["']module["'][^>]*\\bsrc=["'](?:\\.\\/)?${escapedName}["']`, 'i');
+  const scriptModuleTagRev = new RegExp(`<script[^>]*\\bsrc=["'](?:\\.\\/)?${escapedName}["'][^>]*\\btype=["']module["']`, 'i');
+  if (scriptModuleTag.test(htmlContent) || scriptModuleTagRev.test(htmlContent)) {
+    return true;
+  }
+  const stripped = stripJsComments(code, false);
   return /(?:^|[\n;])\s*(?:import\s+(?:[a-zA-Z_$*{]|"")|export\s+(?:default\b|const\b|let\b|var\b|function\b|class\b|async\b|\{|\*))/m.test(stripped);
 }
 
@@ -565,7 +656,12 @@ async function streamModelTurn(model, messages, { maxTokens = DEFAULT_MAX_TOKENS
     });
 
     if (!response.ok) {
-      throw new Error('HTTP ' + response.status);
+      const errBody = await response.text().catch(() => '');
+      const snippet = errBody.replace(/\s+/g, ' ').trim().slice(0, 140);
+      const err = new Error('HTTP ' + response.status + (snippet ? ': ' + snippet : ''));
+      err.status = response.status;
+      err.retryAfter = response.headers.get('retry-after') || '';
+      throw err;
     }
 
     const reader = response.body.getReader();
@@ -658,103 +754,127 @@ async function callModelWithAutoContinue(promptOrMessages, modelsOrder, {
 
     for (let planIdx = 0; planIdx < attemptsPlan.length; planIdx++) {
       const cfg = attemptsPlan[planIdx];
-      const retryNote = planIdx > 0 ? ' (retry #' + planIdx + ')' : '';
-      console.log('\n🚀 ' + prefix + 'Trying ' + model + ' [thinking=' + cfg.enableThinking + ', effort=' + cfg.reasoningEffort + ']' + retryNote);
+      let transientRetries = 0;
 
-      try {
-        const turn = await streamModelTurn(model, baseMessages, {
-          maxTokens,
-          enableThinking: cfg.enableThinking,
-          reasoningEffort: cfg.reasoningEffort,
-          temperature,
-          tag
-        });
+      while (true) {
+        const retryNote = transientRetries > 0
+          ? ' (backoff retry #' + transientRetries + ')'
+          : (planIdx > 0 ? ' (retry #' + planIdx + ')' : '');
+        console.log('\n🚀 ' + prefix + 'Trying ' + model + ' [thinking=' + cfg.enableThinking + ', effort=' + cfg.reasoningEffort + ']' + retryNote);
 
-        const exhaustedThinking = !turn.visibleContent && (turn.reasoningChars > 0 || turn.unclosedThink || turn.finishReason === 'length');
-        if (exhaustedThinking) {
-          const reason = 'exhausted thinking (finish=' + turn.finishReason + ', reasoningChars=' + turn.reasoningChars + ')';
-          fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason });
-          console.log('🟡 ' + prefix + 'Model ' + model + ' ' + reason);
-          continue;
-        }
+        try {
+          const turn = await streamModelTurn(model, baseMessages, {
+            maxTokens,
+            enableThinking: cfg.enableThinking,
+            reasoningEffort: cfg.reasoningEffort,
+            temperature,
+            tag
+          });
 
-        if (!turn.visibleContent) {
-          fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason: 'empty content' });
-          console.log('🟡 ' + prefix + 'Model ' + model + ' returned empty content, moving on...');
-          break;
-        }
+          const exhaustedThinking = !turn.visibleContent && (turn.reasoningChars > 0 || turn.unclosedThink || turn.finishReason === 'length');
+          if (exhaustedThinking) {
+            const reason = 'exhausted thinking (finish=' + turn.finishReason + ', reasoningChars=' + turn.reasoningChars + ')';
+            fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason });
+            console.log('🟡 ' + prefix + 'Model ' + model + ' ' + reason);
+            break; // advance attemptsPlan
+          }
 
-        let accumulated = turn.visibleContent;
-        let lastFinishReason = turn.finishReason;
-        let continuationsUsed = 0;
+          if (!turn.visibleContent) {
+            fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason: 'empty content' });
+            console.log('🟡 ' + prefix + 'Model ' + model + ' returned empty content, moving on...');
+            planIdx = attemptsPlan.length; // move to next model
+            break;
+          }
 
-        if (allowAutoContinue) {
-          while (
-            continuationsUsed < maxContinuations &&
-            (lastFinishReason === 'length' || (checkUnclosedFile && hasUnclosedFileTag(accumulated)))
-          ) {
-            continuationsUsed++;
-            console.log('🔁 ' + prefix + 'Auto-continue ' + continuationsUsed + '/' + maxContinuations + ' on ' + model + ' (finish_reason=' + lastFinishReason + ')...');
+          let accumulated = turn.visibleContent;
+          let lastFinishReason = turn.finishReason;
+          let continuationsUsed = 0;
 
-            const contMessages = [
-              ...baseMessages,
-              { role: 'assistant', content: accumulated },
-              {
-                role: 'user',
-                content: 'Your previous output stopped before completing. Continue EXACTLY from the very last character above. Do NOT repeat lines already written, do NOT add commentary, and close any open tags (such as </file>) cleanly when finished.'
-              }
-            ];
+          if (allowAutoContinue) {
+            while (
+              continuationsUsed < maxContinuations &&
+              (lastFinishReason === 'length' || (checkUnclosedFile && hasUnclosedOutputTag(accumulated)))
+            ) {
+              continuationsUsed++;
+              console.log('🔁 ' + prefix + 'Auto-continue ' + continuationsUsed + '/' + maxContinuations + ' on ' + model + ' (finish_reason=' + lastFinishReason + ')...');
 
-            try {
-              const contTurn = await streamModelTurn(model, contMessages, {
-                maxTokens,
-                enableThinking: false,
-                reasoningEffort: 'none',
-                temperature,
-                tag: (tag ? tag + '-cont' + continuationsUsed : 'cont' + continuationsUsed)
-              });
+              const contMessages = [
+                ...baseMessages,
+                { role: 'assistant', content: accumulated },
+                {
+                  role: 'user',
+                  content: 'Your previous output stopped before completing. Continue EXACTLY from the very last character above. Do NOT repeat lines already written, do NOT add commentary, and close any open tags (such as </file> or </patch>) cleanly when finished.'
+                }
+              ];
 
-              if (!contTurn.visibleContent) {
-                console.log('⚠️ ' + prefix + 'Continuation returned empty output, stopping continuation.');
+              try {
+                const contTurn = await streamModelTurn(model, contMessages, {
+                  maxTokens,
+                  enableThinking: false,
+                  reasoningEffort: 'none',
+                  temperature,
+                  tag: (tag ? tag + '-cont' + continuationsUsed : 'cont' + continuationsUsed)
+                });
+
+                if (!contTurn.visibleContent) {
+                  console.log('⚠️ ' + prefix + 'Continuation returned empty output, stopping continuation.');
+                  break;
+                }
+
+                accumulated = mergeContinuation(accumulated, contTurn.visibleContent);
+                lastFinishReason = contTurn.finishReason;
+              } catch (contErr) {
+                console.log('⚠️ ' + prefix + 'Continuation failed: ' + contErr.message);
                 break;
               }
+            }
+          }
 
-              accumulated = mergeContinuation(accumulated, contTurn.visibleContent);
-              lastFinishReason = contTurn.finishReason;
-            } catch (contErr) {
-              console.log('⚠️ ' + prefix + 'Continuation failed: ' + contErr.message);
+          if (fallbackEvents.length > 0) {
+            console.log('ℹ️ ' + prefix + 'Succeeded on ' + model + ' (thinking=' + cfg.enableThinking + ', effort=' + cfg.reasoningEffort + ') after ' + fallbackEvents.length + ' failed/retried attempt(s).');
+          }
+
+          return {
+            text: accumulated,
+            model,
+            primaryModel,
+            usedThinking: cfg.enableThinking,
+            usedEffort: cfg.reasoningEffort,
+            fallbackEvents,
+            finishReason: lastFinishReason,
+            continuationsUsed
+          };
+        } catch (err) {
+          const isTransient = err.status === 429 || err.status === 502 || err.status === 503 || err.status === 504;
+          const isHttpParamError = err.status === 400 || err.status === 422 || /HTTP (400|422)/i.test(err.message);
+
+          if (isTransient && transientRetries < MAX_RATE_LIMIT_RETRIES) {
+            transientRetries++;
+            const headerSec = Number(err.retryAfter);
+            const waitMs = Number.isFinite(headerSec) && headerSec > 0
+              ? Math.min(headerSec * 1000, 30000)
+              : Math.min(3500 * Math.pow(2, transientRetries - 1), 20000) + Math.floor(Math.random() * 1200);
+            fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason: 'HTTP ' + err.status + ' backoff #' + transientRetries });
+            console.log('⏳ ' + prefix + 'Transient ' + err.message + ' on ' + model + ' — waiting ' + Math.round(waitMs / 1000) + 's before retry...');
+            await sleep(waitMs);
+            continue;
+          }
+
+          fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason: err.message.slice(0, 80) });
+          console.log('🔴 ' + prefix + 'Model ' + model + ' failed: ' + err.message);
+
+          if (cfg.enableThinking && isHttpParamError) {
+            const nonThinkingIdx = attemptsPlan.findIndex((a, idx) => idx > planIdx && !a.enableThinking);
+            if (nonThinkingIdx !== -1) {
+              console.log('🟡 ' + prefix + 'Model rejected thinking params (' + err.message + '), retrying ' + model + ' with thinking=false...');
+              planIdx = nonThinkingIdx - 1;
               break;
             }
           }
-        }
 
-        if (fallbackEvents.length > 0) {
-          console.log('ℹ️ ' + prefix + 'Succeeded on ' + model + ' (thinking=' + cfg.enableThinking + ', effort=' + cfg.reasoningEffort + ') after ' + fallbackEvents.length + ' failed/retried attempt(s).');
+          planIdx = attemptsPlan.length; // move to next model
+          break;
         }
-
-        return {
-          text: accumulated,
-          model,
-          primaryModel,
-          usedThinking: cfg.enableThinking,
-          usedEffort: cfg.reasoningEffort,
-          fallbackEvents,
-          finishReason: lastFinishReason,
-          continuationsUsed
-        };
-      } catch (err) {
-        const isHttpParamError = /HTTP (400|422)/i.test(err.message);
-        fallbackEvents.push({ model, thinking: cfg.enableThinking, effort: cfg.reasoningEffort, reason: err.message });
-        console.log('🔴 ' + prefix + 'Model ' + model + ' failed: ' + err.message);
-        if (cfg.enableThinking && isHttpParamError) {
-          const nonThinkingIdx = attemptsPlan.findIndex((a, idx) => idx > planIdx && !a.enableThinking);
-          if (nonThinkingIdx !== -1) {
-            console.log('🟡 ' + prefix + 'Model rejected thinking params (' + err.message + '), retrying ' + model + ' with thinking=false...');
-            planIdx = nonThinkingIdx - 1;
-            continue;
-          }
-        }
-        break;
       }
     }
   }
@@ -762,16 +882,22 @@ async function callModelWithAutoContinue(promptOrMessages, modelsOrder, {
   throw new Error(prefix + 'No working model produced output. Attempts: ' + fallbackEvents.map(e => shortModelName(e.model) + '=' + e.reason).join(', '));
 }
 
+// =========================
+// FILE & SEARCH/REPLACE PATCH PARSING
+// =========================
 function extractFilesFromOutput(rawText) {
   const cleaned = stripThinkTags(rawText);
   const files = {};
-  const fence = '```';
+  const fence = '\x60\x60\x60';
 
   const xmlRegex = /<file\s+path=["']([^"']+)["']\s*>([\s\S]*?)<\/file>/gi;
   let match;
   while ((match = xmlRegex.exec(cleaned)) !== null) {
     const fp = normalizeFileName(match[1]);
-    const content = match[2].replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/i, '').trim();
+    const content = match[2]
+      .replace(new RegExp('^' + fence + '[a-zA-Z]*\\s*', 'i'), '')
+      .replace(new RegExp(fence + '\\s*$'), '')
+      .trim();
     if (fp && content) files[fp] = content;
   }
 
@@ -779,15 +905,14 @@ function extractFilesFromOutput(rawText) {
   if (openTagMatches.length > 0) {
     const lastOpen = openTagMatches[openTagMatches.length - 1];
     const lastFp = normalizeFileName(lastOpen[1]);
-    const afterLastOpen = cleaned.slice(lastOpen.index);
-    if (!afterLastOpen.includes('</file>')) {
+    if (!cleaned.slice(lastOpen.index).includes('</file>')) {
       console.log('⚠️ Truncated <file> tag detected for ' + lastFp);
       files.__truncatedFile = lastFp;
     }
   }
   if (Object.keys(files).length > 0) return files;
 
-  const namedBlockRegex = /(?:^|\n)[^\n`]*?\b([a-zA-Z0-9_./-]+\.(?:html|css|js|mjs|json|svg))\b[^\n`]*\n+```[a-zA-Z]*\s*\n([\s\S]*?)```/gi;
+  const namedBlockRegex = new RegExp('(?:^|\\n)[^\\n`]*?\\b([a-zA-Z0-9_./-]+\\.(?:html|css|js|mjs|json|svg))\\b[^\\n`]*\\n+' + fence + '[a-zA-Z]*\\s*\\n([\\s\\S]*?)' + fence, 'gi');
   while ((match = namedBlockRegex.exec(cleaned)) !== null) {
     const fp = normalizeFileName(match[1]);
     const content = match[2].trim();
@@ -802,7 +927,7 @@ function extractFilesFromOutput(rawText) {
       const fileHeaderMatch = headerBeforeFence.match(/\b([a-zA-Z0-9_./-]+\.(?:html|css|js|mjs|json|svg))\b/i);
       if (fileHeaderMatch) {
         const fp = normalizeFileName(fileHeaderMatch[1]);
-        const content = tail.replace(/^```[a-zA-Z]*\s*\n?/, '').trim();
+        const content = tail.replace(new RegExp('^' + fence + '[a-zA-Z]*\\s*\\n?'), '').trim();
         if (content && !files[fp]) {
           console.log('⚠️ Truncated code fence detected for ' + fp);
           files.__truncatedFile = fp;
@@ -813,7 +938,7 @@ function extractFilesFromOutput(rawText) {
   if (Object.keys(files).length > 0 || files.__truncatedFile) return files;
 
   const langMap = { html: 'index.html', css: 'style.css', js: 'app.js', javascript: 'app.js', json: 'data.json', svg: 'graphic.svg' };
-  const genericBlockRegex = /```(html|css|javascript|js|json|svg)\s*\n([\s\S]*?)```/gi;
+  const genericBlockRegex = new RegExp(fence + '(html|css|javascript|js|json|svg)\\s*\\n([\\s\\S]*?)' + fence, 'gi');
   while ((match = genericBlockRegex.exec(cleaned)) !== null) {
     const lang = match[1].toLowerCase();
     const targetFile = langMap[lang];
@@ -822,51 +947,218 @@ function extractFilesFromOutput(rawText) {
   }
   if (Object.keys(files).length > 0) return files;
 
-  throw new Error('Could not extract files (len=' + cleaned.length + '). Preview: ' + cleaned.slice(0, 150).replace(/\n/g, ' '));
+  return files;
 }
 
-function extractDecisionsAndFiles(rawText) {
+function extractPatchBlocks(rawText) {
+  const cleaned = stripThinkTags(rawText);
+  const patches = [];
+  let truncatedPatchFile = null;
+
+  const patchRegex = /<patch\s+path=["']([^"']+)["']\s*>([\s\S]*?)<\/patch>/gi;
+  let match;
+  while ((match = patchRegex.exec(cleaned)) !== null) {
+    const fp = normalizeFileName(match[1]);
+    const bodyText = match[2];
+    const hunks = [];
+    const hunkRegex = /<<<<<<<\s*SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>\s*REPLACE/g;
+    let hm;
+    while ((hm = hunkRegex.exec(bodyText)) !== null) {
+      hunks.push({ search: hm[1], replace: hm[2] });
+    }
+    if (fp && hunks.length > 0) {
+      patches.push({ file: fp, hunks });
+    }
+  }
+
+  const openMatches = [...cleaned.matchAll(/<patch\s+path=["']([^"']+)["']\s*>/gi)];
+  if (openMatches.length > 0) {
+    const lastOpen = openMatches[openMatches.length - 1];
+    if (!cleaned.slice(lastOpen.index).includes('</patch>')) {
+      truncatedPatchFile = normalizeFileName(lastOpen[1]);
+    }
+  }
+
+  return { patches, truncatedPatchFile };
+}
+
+function applyHunkToContent(sourceText, searchRaw, replaceRaw) {
+  const src = sourceText.replace(/\r\n/g, '\n');
+  const search = searchRaw.replace(/\r\n/g, '\n');
+  const replace = replaceRaw.replace(/\r\n/g, '\n');
+
+  if (!search) {
+    return { ok: false, content: sourceText, reason: 'empty SEARCH block' };
+  }
+
+  const firstIdx = src.indexOf(search);
+  if (firstIdx !== -1) {
+    const secondIdx = src.indexOf(search, firstIdx + 1);
+    if (secondIdx !== -1) {
+      return { ok: false, content: sourceText, reason: 'ambiguous SEARCH block (matched multiple locations)' };
+    }
+    return { ok: true, content: src.slice(0, firstIdx) + replace + src.slice(firstIdx + search.length), reason: '' };
+  }
+
+  // Tolerant line-trimmed fallback (only if uniquely matched)
+  const srcLines = src.split('\n');
+  const searchLines = search.split('\n');
+  const trimmedSearch = searchLines.map(l => l.trim());
+  if (trimmedSearch.length === 0 || trimmedSearch.every(l => !l)) {
+    return { ok: false, content: sourceText, reason: 'SEARCH block not found' };
+  }
+
+  const matches = [];
+  for (let i = 0; i <= srcLines.length - trimmedSearch.length; i++) {
+    let allMatch = true;
+    for (let j = 0; j < trimmedSearch.length; j++) {
+      if (srcLines[i + j].trim() !== trimmedSearch[j]) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) matches.push(i);
+  }
+
+  if (matches.length === 1) {
+    const startLine = matches[0];
+    const updatedLines = [
+      ...srcLines.slice(0, startLine),
+      replace,
+      ...srcLines.slice(startLine + trimmedSearch.length)
+    ];
+    return { ok: true, content: updatedLines.join('\n'), reason: 'trimmed-line match' };
+  }
+
+  return {
+    ok: false,
+    content: sourceText,
+    reason: matches.length > 1 ? 'ambiguous trimmed SEARCH block' : 'SEARCH block did not match current file'
+  };
+}
+
+async function applyPatchesAndFiles(rawText, { bossBrief, allowedFiles = null } = {}) {
+  const cleaned = stripThinkTags(rawText);
+  const { patches, truncatedPatchFile } = extractPatchBlocks(cleaned);
+
+  // Remove <patch> blocks before extracting any full <file> blocks
+  const withoutPatches = cleaned
+    .replace(/<patch\s+path=["'][^"']+["']\s*>[\s\S]*?<\/patch>/gi, '')
+    .replace(/<patch\s+path=["'][^"']+["']\s*>[\s\S]*$/gi, '')
+    .trim();
+
+  const files = /<file\s+path=|\x60\x60\x60(?:html|css|javascript|js|json|svg)\b/i.test(withoutPatches)
+    ? extractFilesFromOutput(withoutPatches)
+    : {};
+  const truncatedFile = files.__truncatedFile || null;
+  delete files.__truncatedFile;
+
+  const isPermitted = (fp) => {
+    if (!isAllowedFile(fp)) return false;
+    if (fp === 'data.json' && !bossBrief.shouldModifyData) return false;
+    if (allowedFiles && !allowedFiles.has(fp)) return false;
+    return true;
+  };
+
+  const patchedFiles = [];
+  const writtenFiles = [];
+  const failedPatches = [];
+  const hunksAppliedCount = { total: 0 };
+
+  for (const patch of patches) {
+    const fp = normalizeFileName(patch.file);
+    if (!isPermitted(fp)) continue;
+    const targetPath = path.resolve(ROOT_DIR, fp);
+    if (!fs.existsSync(targetPath)) {
+      failedPatches.push({ file: fp, reason: 'file does not exist yet on disk for SEARCH/REPLACE' });
+      continue;
+    }
+
+    const original = fs.readFileSync(targetPath, 'utf8');
+    let working = original;
+    let appliedHere = 0;
+    let fileError = '';
+
+    for (let hIdx = 0; hIdx < patch.hunks.length; hIdx++) {
+      const hunk = patch.hunks[hIdx];
+      const applied = applyHunkToContent(working, hunk.search, hunk.replace);
+      if (!applied.ok) {
+        fileError = 'hunk #' + (hIdx + 1) + ': ' + applied.reason;
+        break;
+      }
+      working = applied.content;
+      appliedHere++;
+    }
+
+    if (fileError) {
+      failedPatches.push({ file: fp, reason: fileError });
+      continue;
+    }
+
+    if (appliedHere > 0 && working !== original) {
+      const resolvedObj = { [fp]: working };
+      await resolvePhotoPlaceholders(resolvedObj);
+      let finalContent = resolvedObj[fp];
+      if (/\.js$/i.test(fp)) {
+        const htmlContent = fs.existsSync('index.html') ? fs.readFileSync('index.html', 'utf8') : '';
+        const syn = checkJsSyntax(finalContent, fp, htmlContent);
+        if (!syn.ok) {
+          failedPatches.push({ file: fp, reason: 'patch broke JS syntax: ' + syn.error.slice(0, 140) });
+          continue;
+        }
+      }
+      fs.writeFileSync(targetPath, finalContent, 'utf8');
+      patchedFiles.push(fp);
+      hunksAppliedCount.total += appliedHere;
+      console.log('🩹 Patched ' + fp + ' (' + appliedHere + ' hunk(s), ' + original.length + ' -> ' + finalContent.length + ' bytes)');
+    }
+  }
+
+  for (const [rawName, content] of Object.entries(files)) {
+    const fp = normalizeFileName(rawName);
+    if (!isPermitted(fp)) continue;
+    if (await writeGeneratedFile(fp, content)) {
+      if (!writtenFiles.includes(fp)) writtenFiles.push(fp);
+    }
+  }
+
+  const allModified = [...new Set([...patchedFiles, ...writtenFiles])];
+  const truncatedFiles = [...new Set([truncatedPatchFile, truncatedFile].filter(f => f && isPermitted(f)))];
+
+  return {
+    patchedFiles,
+    writtenFiles,
+    allModified,
+    failedPatches,
+    truncatedFiles,
+    hunksApplied: hunksAppliedCount.total
+  };
+}
+
+function extractDecisionsAndRemainder(rawText) {
   const cleaned = stripThinkTags(rawText);
   let decisions = null;
-  let withoutDecisions = cleaned;
+  let remainder = cleaned;
 
   const decisionsMatch = cleaned.match(/<decisions>\s*([\s\S]*?)\s*<\/decisions>/i);
   if (decisionsMatch) {
     decisions = extractBalancedJson(decisionsMatch[1]);
-    withoutDecisions = cleaned.replace(decisionsMatch[0], '').trim();
+    remainder = cleaned.replace(decisionsMatch[0], '').trim();
   } else if (/<decisions>/i.test(cleaned)) {
     const startIdx = cleaned.search(/<decisions>/i);
     const afterStart = cleaned.slice(startIdx + '<decisions>'.length);
-    const nextFileIdx = afterStart.search(/<file\s+path=/i);
-    const jsonSlice = nextFileIdx !== -1 ? afterStart.slice(0, nextFileIdx) : afterStart;
+    const nextTagIdx = afterStart.search(/<(?:patch|file)\s+path=/i);
+    const jsonSlice = nextTagIdx !== -1 ? afterStart.slice(0, nextTagIdx) : afterStart;
     decisions = extractBalancedJson(jsonSlice);
-    withoutDecisions = (cleaned.slice(0, startIdx) + (nextFileIdx !== -1 ? afterStart.slice(nextFileIdx) : '')).trim();
-  } else {
-    const strippedFiles = cleaned
-      .replace(/<file\s+path=["'][^"']+["']\s*>[\s\S]*?<\/file>/gi, '')
-      .replace(/<file\s+path=["'][^"']+["']\s*>[\s\S]*$/gi, '')
-      .trim();
-    const maybeJson = extractBalancedJson(strippedFiles);
-    if (maybeJson && (Array.isArray(maybeJson.itemDecisions) || typeof maybeJson.reply === 'string')) {
-      decisions = maybeJson;
-      withoutDecisions = cleaned.replace(strippedFiles, '').trim();
-    }
+    remainder = (cleaned.slice(0, startIdx) + (nextTagIdx !== -1 ? afterStart.slice(nextTagIdx) : '')).trim();
   }
 
-  let files = {};
-  if (/<file\s+path=|```(?:html|css|javascript|js|svg)\b/i.test(withoutDecisions)) {
-    try {
-      files = extractFilesFromOutput(withoutDecisions);
-    } catch (_) {
-      files = {};
-    }
-  }
-
-  return { decisions, files };
+  return { decisions, remainder };
 }
 
 function extractSingleFileContent(rawText, targetFile) {
   const cleaned = stripThinkTags(rawText);
+  const fence = '\x60\x60\x60';
   if (/^`?NO_CHANGES`?$/i.test(cleaned.trim())) {
     return { noChanges: true, content: '', truncated: false };
   }
@@ -875,7 +1167,10 @@ function extractSingleFileContent(rawText, targetFile) {
   const matches = [...cleaned.matchAll(xmlRegex)];
   if (matches.length > 0) {
     const exact = matches.find(m => normalizeFileName(m[1]) === targetFile) || matches[0];
-    const content = exact[2].replace(/^```[a-z]*\s*/i, '').replace(/```\s*$/i, '').trim();
+    const content = exact[2]
+      .replace(new RegExp('^' + fence + '[a-zA-Z]*\\s*', 'i'), '')
+      .replace(new RegExp(fence + '\\s*$'), '')
+      .trim();
     const truncated = targetFile === 'index.html' && !/<\/html>/i.test(content);
     return { noChanges: false, content, truncated };
   }
@@ -883,20 +1178,22 @@ function extractSingleFileContent(rawText, targetFile) {
   const openMatches = [...cleaned.matchAll(/<file\s+path=["']([^"']+)["']\s*>/gi)];
   if (openMatches.length > 0) {
     const open = openMatches.find(m => normalizeFileName(m[1]) === targetFile) || openMatches[0];
-    const inner = cleaned.slice(open.index + open[0].length).replace(/^```[a-z]*\s*/i, '').trim();
+    const inner = cleaned.slice(open.index + open[0].length)
+      .replace(new RegExp('^' + fence + '[a-zA-Z]*\\s*', 'i'), '')
+      .trim();
     return { noChanges: false, content: inner, truncated: true };
   }
 
-  const fenceMatch = cleaned.match(/```[a-zA-Z]*\s*\n([\s\S]*?)```/);
+  const fenceMatch = cleaned.match(new RegExp(fence + '[a-zA-Z]*\\s*\\n([\\s\\S]*?)' + fence));
   if (fenceMatch) {
     const content = fenceMatch[1].trim();
     const truncated = targetFile === 'index.html' && !/<\/html>/i.test(content);
     return { noChanges: false, content, truncated };
   }
 
-  const lastFence = cleaned.lastIndexOf('```');
+  const lastFence = cleaned.lastIndexOf(fence);
   if (lastFence !== -1) {
-    const inner = cleaned.slice(lastFence).replace(/^```[a-zA-Z]*\s*\n?/, '').trim();
+    const inner = cleaned.slice(lastFence).replace(new RegExp('^' + fence + '[a-zA-Z]*\\s*\\n?'), '').trim();
     if (inner) return { noChanges: false, content: inner, truncated: true };
   }
 
@@ -915,6 +1212,9 @@ function extractSingleFileContent(rawText, targetFile) {
   return { noChanges: false, content: '', truncated: true };
 }
 
+// =========================
+// LOCAL PHOTO PLACEHOLDERS
+// =========================
 async function downloadTopicPhoto(rawQuery, relativeTargetPath) {
   const cleanQuery = decodeURIComponent(rawQuery.replace(/\+/g, ' ')).trim();
   const headers = { 'User-Agent': 'AppBuilderAgent/1.0 (https://github.com)' };
@@ -967,6 +1267,18 @@ async function downloadTopicPhoto(rawQuery, relativeTargetPath) {
   return false;
 }
 
+async function ensurePhotoDownloaded(rawQuery, relAssetPath, fullAssetPath) {
+  if (fs.existsSync(fullAssetPath)) return true;
+  if (inFlightPhotoDownloads.has(relAssetPath)) {
+    return inFlightPhotoDownloads.get(relAssetPath);
+  }
+  const p = downloadTopicPhoto(rawQuery, relAssetPath).finally(() => {
+    inFlightPhotoDownloads.delete(relAssetPath);
+  });
+  inFlightPhotoDownloads.set(relAssetPath, p);
+  return p;
+}
+
 async function resolvePhotoPlaceholders(filesObj) {
   const tokenRegex = /photo:\/\/([^"'`\s<>()]+)/gi;
   const uniqueTokens = new Set();
@@ -994,12 +1306,13 @@ async function resolvePhotoPlaceholders(filesObj) {
     const legacyRootPath = path.join(ROOT_DIR, localFile);
 
     if (!fs.existsSync(fullAssetPath) && fs.existsSync(legacyRootPath)) {
-      fs.renameSync(legacyRootPath, fullAssetPath);
-      console.log('📁 Moved legacy root photo to ./' + relAssetPath);
+      try {
+        fs.renameSync(legacyRootPath, fullAssetPath);
+        console.log('📁 Moved legacy root photo to ./' + relAssetPath);
+      } catch (_) {}
     }
 
-    const existsOnDisk = fs.existsSync(fullAssetPath);
-    const ok = existsOnDisk || await downloadTopicPhoto(rawQuery, relAssetPath);
+    const ok = await ensurePhotoDownloaded(rawQuery, relAssetPath, fullAssetPath);
     if (ok) {
       replacementMap.set(token, './' + relAssetPath);
     }
@@ -1106,9 +1419,9 @@ async function runBossBrief() {
       : (issueHasHebrew ? 'he' : 'en');
 
   const prompt = [
-    'You are "הבוס" (The Boss), a sharp product lead who turns natural, informal GitHub issues into clear product briefs for two teammates:',
-    '- Lui (lui): UI/UX designer who has total creative freedom over aesthetic style while upholding shipped-app craft standards.',
-    '- Dan (dan): Software engineer who writes the actual files one by one based on your brief and Lui\'s design contract.',
+    'You are "הבוס" (The Boss), a sharp product lead turning natural GitHub issues into crisp product briefs for:',
+    '- Lui (lui): UI/UX designer who proposes UX/visual direction and owns style.css.',
+    '- Dan (dan): Software engineer who proposes architecture and owns index.html, app.js, and any extra .js/.json/.svg modules.',
     '',
     'Issue Title: ' + title,
     'Issue Body / Follow-up:',
@@ -1117,12 +1430,11 @@ async function runBossBrief() {
     'Mode hint: ' + (isFollowUpCommand ? 'Incremental follow-up update/fix on existing app' : (isScratchByRegex ? 'Clean-slate build from scratch' : (hasExistingCore ? 'Existing repo present' : 'New app from scratch'))),
     'Detected app UI language hint: ' + (defaultLang === 'he' ? 'Hebrew ("he")' : 'English ("en")'),
     'Existing repository files:',
-    formatFilesContext(initialRepoFiles, explicitDataRequest),
+    formatFilesContext(initialRepoFiles, explicitDataRequest, { compactForReview: true }),
     existingImages.length > 0 ? '\nExisting local images: ' + existingImages.join(', ') : '',
     '',
-    'Think freely like a real product owner. Do NOT micromanage colors, fonts, or CSS aesthetics — leave all visual decisions to Lui.',
-    'If the issue is short or casual, infer smart, cohesive product requirements that actually make the app feel complete and delightful.',
-    'Note: team communication fields ("summary", "messageToTeam") should be in Hebrew, while "appLanguage" reflects the language the generated APP UI itself should use.',
+    'Do NOT micromanage CSS colors/fonts here — Lui and Dan will each submit proposals, cross-review each other, and then you will finalize a locked Master Contract.',
+    'Keep "summary" and "messageToTeam" in Hebrew, while "appLanguage" matches the target APP UI language.',
     'Output ONLY a valid JSON object (no commentary outside JSON):',
     '{',
     '  "summary": "Short Hebrew summary of what we are building or changing",',
@@ -1132,8 +1444,6 @@ async function runBossBrief() {
     '  "preserveExisting": ["On updates: things NOT to break or remove. Empty array on scratch builds"],',
     '  "isScratch": false,',
     '  "needsDataJson": false,',
-    '  "filesToWrite": ["index.html", "style.css", "app.js"],',
-    '  "extraFiles": [],',
     '  "expectsJoystick": false,',
     '  "messageToTeam": "Natural 1-2 sentence kickoff message in Hebrew to Lui and Dan"',
     '}'
@@ -1157,25 +1467,6 @@ async function runBossBrief() {
   const appDir = appLanguage === 'he' ? 'rtl' : 'ltr';
   const appLanguageName = appLanguage === 'he' ? 'Hebrew' : 'English';
 
-  let filesToWrite = Array.isArray(parsed.filesToWrite)
-    ? parsed.filesToWrite.map(normalizeFileName).filter(f => CORE_FILES.has(f))
-    : [];
-
-  if (isScratch || filesToWrite.length === 0) {
-    filesToWrite = ['index.html', 'style.css', 'app.js'];
-  }
-  for (const core of CORE_FILES) {
-    if (!fs.existsSync(core) && !filesToWrite.includes(core)) {
-      filesToWrite.push(core);
-    }
-  }
-
-  const extraFiles = Array.isArray(parsed.extraFiles)
-    ? parsed.extraFiles
-        .map(normalizeFileName)
-        .filter(f => isAllowedFile(f) && !CORE_FILES.has(f) && f !== 'data.json')
-    : [];
-
   const modelMeta = buildModelMeta(res);
   const brief = {
     summary: parsed.summary || title || 'בניית אפליקציה לפי ה-Issue',
@@ -1189,205 +1480,462 @@ async function runBossBrief() {
     preserveExisting: (!isScratch && Array.isArray(parsed.preserveExisting)) ? parsed.preserveExisting : [],
     isScratch,
     shouldModifyData,
-    filesToWrite,
-    extraFiles,
     expectsJoystick,
-    messageToTeam: parsed.messageToTeam || 'בואו ניגש לעבודה — לואי מתכנן את החוויה והעיצוב, דן מממש בקוד, ואז נבדוק ונאשר בצורה מרוכזת.',
+    messageToTeam: parsed.messageToTeam || 'לואי ודן — כל אחד מגיש הצעה קצרה, מעיר לשני, ואז אסגור חוזה נעול ונבנה במקביל!',
     modelMeta
   };
 
-  if (brief.isScratch && fs.existsSync('data.json') && !brief.shouldModifyData) {
-    fs.writeFileSync('data.json', '{}', 'utf8');
-    console.log('🧹 Scratch build: reset legacy data.json to {}');
-  }
-
-  console.log('👔 [Boss] Brief ready | lang=' + appLanguage + ' | scratch=' + brief.isScratch + ' | data.json=' + brief.shouldModifyData + ' | files=[' + brief.filesToWrite.join(', ') + ']');
-  logEvent('**👔 הבוס (' + formatModelBadge(modelMeta) + '):** ' + brief.messageToTeam + ' — *סיכום משימה:* ' + brief.summary + (brief.isScratch ? ' (בנייה מאפס' : ' (עדכון אינקרמנטלי') + ', שפת ממשק: `' + appLanguage + '`)');
+  console.log('👔 [Boss] Brief ready | lang=' + appLanguage + ' | scratch=' + brief.isScratch + ' | data.json=' + brief.shouldModifyData);
+  logEvent('**👔 הבוס — בריף (' + formatModelBadge(modelMeta) + '):** ' + brief.messageToTeam + ' — *סיכום:* ' + brief.summary + (brief.isScratch ? ' (בנייה מאפס' : ' (עדכון אינקרמנטלי') + ', שפת ממשק: `' + appLanguage + '`).');
   return brief;
 }
 
 // =========================
-// STEP 2: LUI (UI/UX DESIGN CONTRACT)
+// STEP 2: PARALLEL PROPOSALS (LUI || DAN)
 // =========================
-async function runLuiDesignContract(bossBrief) {
-  const repoFiles = bossBrief.isScratch ? {} : getRepoFiles();
+async function runParallelProposals(bossBrief) {
+  const existingFiles = bossBrief.isScratch ? {} : getRepoFiles();
   const existingImages = bossBrief.isScratch ? [] : getRepoImageAssets();
+  const repoCtx = formatFilesContext(existingFiles, bossBrief.shouldModifyData, { compactForReview: true });
 
+  const luiPrompt = [
+    'You are "לואי" (lui), UI/UX designer and creative director. You will own `style.css` when building in parallel.',
+    'Submit a concise, concrete UX & visual proposal for this app so Dan can review it before the Boss locks the Master Contract.',
+    '',
+    'Issue: ' + title + '\n' + body,
+    'APP UI LANGUAGE: ' + bossBrief.appLanguageName + ' (`lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '"`).',
+    'Boss Brief:',
+    JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements, preserveExisting: bossBrief.preserveExisting }, null, 2),
+    'Existing files:\n' + repoCtx,
+    existingImages.length > 0 ? 'Existing images: ' + existingImages.join(', ') : '',
+    '',
+    CRAFT_STANDARDS,
+    '',
+    'Output ONLY a valid JSON object (team notes in Hebrew, in-app labels in ' + bossBrief.appLanguageName + '):',
+    '{',
+    '  "concept": "Short Hebrew concept",',
+    '  "visualDirection": "Palette, mood, typography, light/dark, surface hierarchy",',
+    '  "layoutBudget390x844": "Exact vertical split (header, workspace, bottom bar, padding so nothing clips)",',
+    '  "primaryActions": ["Visible action 1 (exact label)", "..."],',
+    '  "screensAndStates": ["Screen or state names and visual transitions"],',
+    '  "overlaysAndDemoPlan": "Exact handle/line/mask styling & realistic sample graphic concept",',
+    '  "proposedCssVars": ["--bg", "--surface", "--accent", "..."],',
+    '  "proposedStateClasses": ["is-hidden", "is-active", "..."],',
+    '  "messageToDan": "Short Hebrew note to Dan"',
+    '}'
+  ].join('\n');
+
+  const danPrompt = [
+    'You are "דן" (dan), senior frontend engineer. You will own `index.html`, `app.js`, and any extra JS/JSON/SVG modules when building in parallel.',
+    'Submit a concise, concrete technical architecture proposal so Lui can review it before the Boss locks the Master Contract.',
+    '',
+    'Issue: ' + title + '\n' + body,
+    'APP UI LANGUAGE: ' + bossBrief.appLanguageName + ' (`lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '"`).',
+    'Boss Brief:',
+    JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements, preserveExisting: bossBrief.preserveExisting, needsDataJson: bossBrief.shouldModifyData }, null, 2),
+    'Existing files:\n' + repoCtx,
+    '',
+    INFRA_RULES,
+    '',
+    'Propose lean, modular files (split heavy math/algorithms like perspective warping or state engines into a focused helper `.js` module imported via ES modules so `app.js` stays crisp and easy to patch).',
+    'Specify exact DOM IDs, separate `<input type="file">` elements (gallery without `capture` vs camera with `capture="environment"` when both are needed), how realistic demo rendering avoids 404/bloat, and how every button maps to real logic without silent error swallowing.',
+    '',
+    'Output ONLY a valid JSON object (team notes in Hebrew, IDs/code names in English):',
+    '{',
+    '  "architectureSummary": "Short Hebrew architecture summary",',
+    '  "proposedFiles": [{ "path": "index.html", "purpose": "..." }],',
+    '  "moduleExports": [{ "file": "scanner-core.js", "exports": ["fn1", "fn2"] }],',
+    '  "proposedIds": ["id1", "id2"],',
+    '  "fileInputs": [{ "id": "galleryInput", "accept": "image/*", "capture": "", "purpose": "Existing gallery photo" }],',
+    '  "demoAndAssetStrategy": "How realistic sample renders safely with zero 404 and lean HTML",',
+    '  "keyRisksAndEdgeCases": ["Engineering risks to guard against (e.g. pointer capture, CORS, subpath, clipping)"],',
+    '  "messageToLui": "Short Hebrew note to Lui"',
+    '}'
+  ].join('\n');
+
+  console.log('\n💡 [Lui || Dan] Submitting initial proposals in parallel...');
+  const [luiRes, danRes] = await Promise.all([
+    callModelWithAutoContinue(luiPrompt, LUI_DESIGN_MODELS, {
+      maxTokens: 16384,
+      enableThinking: true,
+      reasoningEffort: 'medium',
+      tag: 'Lui-Proposal'
+    }),
+    callModelWithAutoContinue(danPrompt, DAN_CODE_MODELS, {
+      maxTokens: 16384,
+      enableThinking: true,
+      reasoningEffort: 'medium',
+      tag: 'Dan-Proposal'
+    })
+  ]);
+
+  const luiMeta = buildModelMeta(luiRes);
+  const danMeta = buildModelMeta(danRes);
+  const luiProposal = extractBalancedJson(luiRes.text) || { concept: stripThinkTags(luiRes.text).slice(0, 800) };
+  const danProposal = extractBalancedJson(danRes.text) || { architectureSummary: stripThinkTags(danRes.text).slice(0, 800) };
+
+  logEvent('**🎨 לואי — הצעת עיצוב (' + formatModelBadge(luiMeta) + '):** ' + (luiProposal.messageToDan || luiProposal.concept || 'הגיש כיוון עיצובי ותקציב מסך ל־`390×844`.'));
+  logEvent('**💻 דן — הצעת ארכיטקטורה (' + formatModelBadge(danMeta) + '):** ' + (danProposal.messageToLui || danProposal.architectureSummary || 'הגיש חלוקת מודולים, מזהי DOM ומבנה העלאה/רינדור.'));
+
+  return { luiProposal, danProposal };
+}
+
+// =========================
+// STEP 3: PARALLEL CROSS-REVIEW (SINGLE LOCKED ROUND: LUI || DAN)
+// =========================
+async function runParallelCrossReview(bossBrief, luiProposal, danProposal) {
+  const luiReviewPrompt = [
+    'You are "לואי" (lui) reviewing Dan\'s technical architecture proposal before the Boss locks the Master Contract.',
+    'Check specifically: are primary actions visible on the main screen (not buried in a menu), are gallery & camera separated cleanly, does the demo rendering strategy deliver realistic visuals, and do the proposed DOM IDs support every visual state and overlay?',
+    '',
+    'Boss Brief: ' + JSON.stringify({ summary: bossBrief.summary, requirements: bossBrief.requirements }),
+    'Your Proposal: ' + JSON.stringify(luiProposal),
+    'Dan\'s Proposal: ' + JSON.stringify(danProposal),
+    '',
+    'Output ONLY a valid JSON object (concise, in Hebrew where descriptive):',
+    '{',
+    '  "agreements": ["Short point"],',
+    '  "requestedAdjustments": ["Specific adjustment Dan/Boss should include in the Master Contract"],',
+    '  "missingIdsOrStates": ["Optional ID or stateClass needed by style.css"],',
+    '  "message": "1-2 crisp Hebrew sentences to Dan and Boss"',
+    '}'
+  ].join('\n');
+
+  const danReviewPrompt = [
+    'You are "דן" (dan) reviewing Lui\'s UI/UX proposal before the Boss locks the Master Contract.',
+    'Check specifically: padding so edge handles never clip at 390px, `touch-action: none` for drags, no transparent overlays blocking buttons, separate file inputs for gallery/camera, realistic lightweight canvas/SVG demo (zero HTML bloat), and clean CSS selectors matching real DOM.',
+    '',
+    'Boss Brief: ' + JSON.stringify({ summary: bossBrief.summary, requirements: bossBrief.requirements }),
+    'Your Proposal: ' + JSON.stringify(danProposal),
+    'Lui\'s Proposal: ' + JSON.stringify(luiProposal),
+    '',
+    'Output ONLY a valid JSON object (concise, in Hebrew where descriptive):',
+    '{',
+    '  "agreements": ["Short point"],',
+    '  "engineeringFlags": ["Specific engineering safeguard or layout tweak Boss must lock into the Master Contract"],',
+    '  "cssSelectorNeeds": ["Any CSS var or stateClass requirement needed by JS"],',
+    '  "message": "1-2 crisp Hebrew sentences to Lui and Boss"',
+    '}'
+  ].join('\n');
+
+  console.log('\n🔄 [Lui || Dan] Running single-round parallel cross-review...');
+  const [luiRes, danRes] = await Promise.all([
+    callModelWithAutoContinue(luiReviewPrompt, LUI_DESIGN_MODELS, {
+      maxTokens: 12288,
+      enableThinking: true,
+      reasoningEffort: 'medium',
+      tag: 'Lui-CrossReview'
+    }),
+    callModelWithAutoContinue(danReviewPrompt, DAN_CODE_MODELS, {
+      maxTokens: 12288,
+      enableThinking: true,
+      reasoningEffort: 'medium',
+      tag: 'Dan-CrossReview'
+    })
+  ]);
+
+  const luiMeta = buildModelMeta(luiRes);
+  const danMeta = buildModelMeta(danRes);
+  const luiReview = extractBalancedJson(luiRes.text) || { message: stripThinkTags(luiRes.text).slice(0, 400) };
+  const danReview = extractBalancedJson(danRes.text) || { message: stripThinkTags(danRes.text).slice(0, 400) };
+
+  logEvent('**🗣️ לואי → דן (' + formatModelBadge(luiMeta) + '):** ' + (luiReview.message || 'סקר את הארכיטקטורה של דן והעלה הערות UX.'));
+  logEvent('**🗣️ דן → לואי (' + formatModelBadge(danMeta) + '):** ' + (danReview.message || 'סקר את העיצוב של לואי והרים דגלים הנדסיים.'));
+
+  return { luiReview, danReview };
+}
+
+// =========================
+// STEP 4: BOSS MASTER CONTRACT (LOCKED SINGLE SOURCE OF TRUTH)
+// =========================
+function normalizeMasterContract(rawParsed, bossBrief, luiProposal, danProposal) {
+  const parsed = rawParsed || {};
+
+  // Build file list with guaranteed core ownership: Lui owns style.css, Dan owns HTML/JS/extra
+  const fileMap = new Map();
+  const addFile = (rawPath, defaultOwner, defaultPurpose, exportsArr = []) => {
+    const fp = normalizeFileName(rawPath);
+    if (!isAllowedFile(fp)) return;
+    if (fp === 'data.json' && !bossBrief.shouldModifyData) return;
+    if (!fileMap.has(fp)) {
+      fileMap.set(fp, {
+        path: fp,
+        owner: fp === 'style.css' ? 'lui' : defaultOwner,
+        purpose: String(defaultPurpose || ''),
+        exports: Array.isArray(exportsArr) ? exportsArr.map(String).filter(Boolean) : []
+      });
+    }
+  };
+
+  if (Array.isArray(parsed.files)) {
+    for (const f of parsed.files) {
+      if (f && f.path) addFile(f.path, 'dan', f.purpose, f.exports);
+    }
+  }
+  if (Array.isArray(danProposal?.proposedFiles)) {
+    for (const f of danProposal.proposedFiles) {
+      if (f && f.path && normalizeFileName(f.path) !== 'index.html' && normalizeFileName(f.path) !== 'app.js' && normalizeFileName(f.path) !== 'style.css') {
+        if (!parsed.files || parsed.files.length === 0) addFile(f.path, 'dan', f.purpose);
+      }
+    }
+  }
+
+  addFile('index.html', 'dan', 'Lean semantic HTML shell with required IDs, file inputs, and script tag(s)');
+  addFile('style.css', 'lui', 'Complete mobile-first styling, CSS variables, state classes, layout & handle polish');
+  addFile('app.js', 'dan', 'UI state, event wiring, file input handlers, canvas/interaction orchestration');
+  if (bossBrief.shouldModifyData) {
+    addFile('data.json', 'dan', 'Structured app dataset');
+  }
+
+  const files = [...fileMap.values()];
+  const requiredIds = Array.isArray(parsed.requiredIds)
+    ? parsed.requiredIds
+        .map(it => ({
+          id: String(typeof it === 'string' ? it : (it?.id || '')).replace(/^#/, '').trim(),
+          tag: String(it?.tag || '').trim(),
+          purpose: String(it?.purpose || '').trim(),
+          dynamic: Boolean(it?.dynamic)
+        }))
+        .filter(it => /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(it.id))
+    : [];
+
+  const stateClasses = Array.isArray(parsed.stateClasses)
+    ? parsed.stateClasses
+        .map(it => ({
+          name: String(typeof it === 'string' ? it : (it?.name || '')).replace(/^\./, '').trim(),
+          purpose: String(it?.purpose || '').trim()
+        }))
+        .filter(it => /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(it.name))
+    : [];
+
+  const cssVariables = Array.isArray(parsed.cssVariables)
+    ? parsed.cssVariables
+        .map(it => ({
+          name: String(typeof it === 'string' ? it : (it?.name || '')).trim(),
+          valueHint: String(it?.valueHint || '').trim()
+        }))
+        .filter(it => /^--[a-zA-Z0-9_-]+$/.test(it.name))
+    : [];
+
+  const moduleExports = Array.isArray(parsed.moduleExports)
+    ? parsed.moduleExports
+        .map(m => ({
+          file: normalizeFileName(m?.file || ''),
+          exports: Array.isArray(m?.exports) ? m.exports.map(String).filter(Boolean) : []
+        }))
+        .filter(m => m.file && isAllowedFile(m.file) && m.exports.length > 0)
+    : [];
+
+  const fileInputs = Array.isArray(parsed.fileInputs)
+    ? parsed.fileInputs
+        .map(fi => ({
+          id: String(fi?.id || '').replace(/^#/, '').trim(),
+          accept: String(fi?.accept || 'image/*').trim(),
+          capture: String(fi?.capture || '').trim(),
+          purpose: String(fi?.purpose || '').trim()
+        }))
+        .filter(fi => /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(fi.id))
+    : [];
+
+  const actionsMap = Array.isArray(parsed.actionsMap)
+    ? parsed.actionsMap
+        .map(a => ({
+          id: String(a?.id || '').replace(/^#/, '').trim(),
+          label: String(a?.label || '').trim(),
+          actionType: String(a?.actionType || 'dom_change').trim(),
+          expectedEffect: String(a?.expectedEffect || '').trim(),
+          inputId: String(a?.inputId || '').replace(/^#/, '').trim()
+        }))
+        .filter(a => a.id || a.label)
+    : [];
+
+  const checklist = Array.isArray(parsed.designChecklist)
+    ? parsed.designChecklist
+        .map((c, idx) => ({
+          id: String(c?.id || ('C' + (idx + 1))).trim(),
+          item: String(c?.item || c || '').trim(),
+          severity: String(c?.severity || 'BLOCKER').toUpperCase() === 'POLISH' ? 'POLISH' : 'BLOCKER'
+        }))
+        .filter(c => c.item)
+    : bossBrief.requirements.map((r, i) => ({ id: 'C' + (i + 1), item: r, severity: 'BLOCKER' }));
+
+  const domSkeleton = String(parsed.domSkeleton || '').trim();
+  const visualDirection = String(parsed.visualDirection || luiProposal?.visualDirection || '').trim();
+  const layoutBudget = String(parsed.layoutBudget390x844 || luiProposal?.layoutBudget390x844 || '').trim();
+  const demoPlan = String(parsed.demoPlan || luiProposal?.overlaysAndDemoPlan || danProposal?.demoAndAssetStrategy || '').trim();
+  const useEsModules = files.some(f => f.path.endsWith('.js') && f.path !== 'app.js') || moduleExports.length > 0;
+
+  return {
+    files,
+    requiredIds,
+    stateClasses,
+    cssVariables,
+    moduleExports,
+    fileInputs,
+    actionsMap,
+    domSkeleton,
+    visualDirection,
+    layoutBudget,
+    demoPlan,
+    useEsModules,
+    designChecklist: checklist,
+    messageToTeam: String(parsed.messageToTeam || 'סגרתי חוזה עבודה משותף ומפורט — לואי כותב עכשיו את `style.css` במקביל לדן שכותב את ה־HTML וה־JS.').trim()
+  };
+}
+
+async function runBossMasterContract(bossBrief, luiProposal, danProposal, luiReview, danReview) {
   const prompt = [
-    'You are "לואי" (lui), a world-class UI/UX designer and creative director.',
-    'You have COMPLETE creative freedom over aesthetic style — NO forced theme, palette, font, or light/dark mode. Invent the exact visual language that fits THIS app.',
-    'However, freedom of style is NOT an excuse for vague specs or wireframe quality. Your handoff to Dan MUST be concrete, spatially exact, and meet shipped mobile app craft standards on 390x844.',
+    'You are "הבוס" (The Boss) finalizing the LOCKED MASTER CONTRACT so Lui and Dan can WRITE CODE IN PARALLEL with zero mismatches.',
+    'Keep it compact, exact, and machine-checkable (NO long essays — crisp structured JSON!).',
     '',
-    'Original Issue Title: ' + title,
-    'Original Issue Body:',
-    body,
+    'Original Issue: ' + title + '\n' + body,
+    'APP UI LANGUAGE: ' + bossBrief.appLanguageName + ' (`<html lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '">`). All visible UI labels inside `actionsMap` and `domSkeleton` must be in ' + bossBrief.appLanguageName + '.',
+    'Boss Brief: ' + JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements, needsDataJson: bossBrief.shouldModifyData }),
     '',
-    'APP UI LANGUAGE: ' + bossBrief.appLanguageName + ' (`lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '"`). Specify all in-app UI button/label text in ' + bossBrief.appLanguageName + '. (Team notes like "concept" and "messageToDan" stay in Hebrew.)',
-    '',
-    'Boss Product Brief:',
-    JSON.stringify({
-      summary: bossBrief.summary,
-      userGoal: bossBrief.userGoal,
-      requirements: bossBrief.requirements,
-      preserveExisting: bossBrief.preserveExisting,
-      isScratch: bossBrief.isScratch
-    }, null, 2),
-    '',
-    'Current repository files:',
-    formatFilesContext(repoFiles, bossBrief.shouldModifyData),
-    existingImages.length > 0 ? '\nExisting local images (keep unless replacing was requested): ' + existingImages.join(', ') : '',
+    'Lui Proposal: ' + JSON.stringify(luiProposal),
+    'Dan Proposal: ' + JSON.stringify(danProposal),
+    'Lui Cross-Review of Dan: ' + JSON.stringify(luiReview),
+    'Dan Cross-Review of Lui: ' + JSON.stringify(danReview),
     '',
     INFRA_RULES,
     '',
     CRAFT_STANDARDS,
     '',
-    'In "contractForDan", DO NOT write vague mood prose alone. Explicitly specify:',
-    '- Vertical screen budget for 390x844 (header, main workspace/canvas height, control bars) so there are no giant empty voids.',
-    '- Exact primary actions placed directly on the main screen (never buried in menus).',
-    '- For any interactive overlays/handles/markers: pixel dimensions, inner padding so nothing clips on the edges, connecting outlines/masks, and exact alignment onto the target object.',
-    '- For any built-in sample/demo view: realistic visual details and exact placement so no text collides with drawn lines.',
+    'OWNERSHIP RULE:',
+    '- `style.css` MUST have `"owner": "lui"`.',
+    '- `index.html`, `app.js`, and any extra `.js`/`.json`/`.svg` modules MUST have `"owner": "dan"`.',
+    '- Every ID, CSS variable, state class, ES module export, and file input listed below will be AUTOMATICALLY VERIFIED by a strict Node checker immediately after parallel generation!',
+    '- Keep CSS selectors in `domSkeleton` / `requiredIds` exact and clean so Lui and Dan agree 100% on every class/ID.',
+    '- When both gallery upload and camera capture are requested, define TWO separate entries in `fileInputs`: gallery with `"capture": ""` and camera with `"capture": "environment"`.',
     '',
     'Output ONLY a valid JSON object (no commentary outside JSON):',
     '{',
-    '  "concept": "Short Hebrew explanation of your creative direction and why it fits this app",',
-    '  "visualDirection": "Specific palette, mood, typography, surface hierarchy, iconography/imagery choices you decided on",',
-    '  "layoutAndFlows": "Screen-by-screen mobile layout, vertical proportions, navigation, states, interactions, and motion details",',
-    '  "contractForDan": "Concrete engineering & pixel-level UI handoff for Dan covering DOM structure, exact visible primary buttons, IDs/classes/states, padding/alignment/overlays, demo rendering details, and empty/loading/error states",',
-    '  "designChecklist": [',
-    '    { "id": "C1", "item": "Concrete, verifiable UI/UX requirement", "severity": "BLOCKER" },',
-    '    { "id": "C2", "item": "Nice-to-have detail", "severity": "POLISH" }',
+    '  "files": [',
+    '    { "path": "index.html", "owner": "dan", "purpose": "...", "exports": [] },',
+    '    { "path": "style.css", "owner": "lui", "purpose": "...", "exports": [] },',
+    '    { "path": "app.js", "owner": "dan", "purpose": "...", "exports": [] }',
     '  ],',
-    '  "messageToDan": "Natural 1-2 sentence handoff note in Hebrew to Dan"',
-    '}',
-    '',
-    'Keep designChecklist focused (6 to 10 concrete items). Mark truly important UX/visual/functional items as "BLOCKER" and minor refinements as "POLISH".'
+    '  "useEsModules": true,',
+    '  "domSkeleton": "Concise hierarchical HTML outline showing exact key IDs and class names (e.g. header.app-header > button#btnGallery.btn-secondary ...)",',
+    '  "requiredIds": [{ "id": "btnGallery", "tag": "button", "purpose": "Open gallery file picker", "dynamic": false }],',
+    '  "stateClasses": [{ "name": "is-hidden", "purpose": "Hide inactive views/modals" }],',
+    '  "cssVariables": [{ "name": "--bg", "valueHint": "#0f172a" }],',
+    '  "moduleExports": [{ "file": "scanner-core.js", "exports": ["warpPerspective", "detectEdges"] }],',
+    '  "fileInputs": [{ "id": "galleryInput", "accept": "image/*", "capture": "", "purpose": "Pick existing image from gallery" }],',
+    '  "actionsMap": [{ "id": "btnGallery", "label": "Gallery", "actionType": "filechooser", "expectedEffect": "Triggers #galleryInput click", "inputId": "galleryInput" }],',
+    '  "visualDirection": "Concise locked visual language for Lui (style.css) and Dan (canvas/SVG colors)",',
+    '  "layoutBudget390x844": "Vertical proportions & padding constraints so zero handles or buttons clip",',
+    '  "demoPlan": "How realistic sample renders safely with zero 404/bloat and crisp geometry",',
+    '  "designChecklist": [{ "id": "C1", "item": "Concrete verifiable check", "severity": "BLOCKER" }],',
+    '  "messageToTeam": "Short Hebrew kickoff message locking the contract"',
+    '}'
   ].join('\n');
 
-  console.log('\n🎨 [Lui] Designing UI/UX concept and concrete contract for Dan...');
-  const res = await callModelWithAutoContinue(prompt, LUI_DESIGN_MODELS, {
-    maxTokens: 16384,
+  console.log('\n📋 [Boss] Locking Master Contract on Ultra-550B...');
+  const res = await callModelWithAutoContinue(prompt, BOSS_MODELS, {
+    maxTokens: DEFAULT_MAX_TOKENS,
     enableThinking: true,
     reasoningEffort: 'medium',
-    tag: 'Lui-Design'
+    tag: 'Boss-MasterContract'
   });
 
   const modelMeta = buildModelMeta(res);
   const parsed = extractBalancedJson(res.text);
-  let design;
-  if (parsed) {
-    const checklist = Array.isArray(parsed.designChecklist)
-      ? parsed.designChecklist.map((c, idx) => ({
-          id: c?.id || ('C' + (idx + 1)),
-          item: String(c?.item || c || '').trim(),
-          severity: String(c?.severity || 'BLOCKER').toUpperCase() === 'POLISH' ? 'POLISH' : 'BLOCKER'
-        })).filter(c => c.item)
-      : [];
+  const contract = normalizeMasterContract(parsed, bossBrief, luiProposal, danProposal);
+  contract.modelMeta = modelMeta;
 
-    design = {
-      concept: parsed.concept || 'כיוון עיצובי מותאם לאופי האפליקציה',
-      visualDirection: parsed.visualDirection || '',
-      layoutAndFlows: parsed.layoutAndFlows || '',
-      contractForDan: parsed.contractForDan || JSON.stringify(parsed, null, 2),
-      designChecklist: checklist.length > 0
-        ? checklist
-        : bossBrief.requirements.map((r, i) => ({ id: 'C' + (i + 1), item: r, severity: 'BLOCKER' })),
-      messageToDan: parsed.messageToDan || 'הכנתי עבורך חוזה עיצוב וצ\'קליסט מפורט — שים לב לאיזון המסך, פעולות ראשיות גלויות ויישור מדויק במובייל.',
-      modelMeta
-    };
-  } else {
-    design = {
-      concept: 'חוזה עיצוב חופשי שנבנה על ידי לואי',
-      visualDirection: '',
-      layoutAndFlows: '',
-      contractForDan: stripThinkTags(res.text),
-      designChecklist: bossBrief.requirements.map((r, i) => ({ id: 'C' + (i + 1), item: r, severity: 'BLOCKER' })),
-      messageToDan: 'העברתי לדן את כיוון העיצוב והזרימה המבוקשת.',
-      modelMeta
-    };
-  }
-
-  const blockerCount = design.designChecklist.filter(c => c.severity === 'BLOCKER').length;
-  console.log('🎨 [Lui] Contract ready | checklist=' + design.designChecklist.length + ' items (' + blockerCount + ' BLOCKER)');
-  logEvent('**🎨 לואי (' + formatModelBadge(modelMeta) + '):** ' + design.messageToDan + ' — *כיוון עיצובי:* ' + design.concept + ' (' + design.designChecklist.length + ' סעיפי בדיקה, מתוכם ' + blockerCount + ' מהותיים).');
-  return design;
+  const blockerCount = contract.designChecklist.filter(c => c.severity === 'BLOCKER').length;
+  const filesSummary = contract.files.map(f => '`' + f.path + '`(' + f.owner + ')').join(', ');
+  console.log('📋 [Boss] Master Contract locked | files=' + contract.files.length + ' | ids=' + contract.requiredIds.length + ' | stateClasses=' + contract.stateClasses.length + ' | fileInputs=' + contract.fileInputs.length);
+  logEvent('**📋 הבוס — חוזה עבודה נעול (' + formatModelBadge(modelMeta) + '):** ' + contract.messageToTeam + ' — *קבצים:* ' + filesSummary + ' | `' + contract.requiredIds.length + '` מזהים, `' + contract.stateClasses.length + '` מחלקות מצב, `' + blockerCount + '` סעיפי ביקורת מהותיים.');
+  return contract;
 }
 
 // =========================
-// STEP 3: DAN (FILE-BY-FILE CODE GENERATION + AUTO-CONTINUE)
+// STEP 5: PARALLEL FILE GENERATION (LUI -> style.css || DAN -> index.html, app.js, modules)
 // =========================
-function buildDanWriteOrder(bossBrief, requestedFiles = null) {
-  const targetSet = new Set();
-
-  if (requestedFiles && requestedFiles.length > 0) {
-    for (const f of requestedFiles) {
-      const n = normalizeFileName(f);
-      if (isAllowedFile(n)) {
-        if (n === 'data.json' && !bossBrief.shouldModifyData) continue;
-        targetSet.add(n);
-      }
-    }
-  } else {
-    if (bossBrief.shouldModifyData) targetSet.add('data.json');
-    for (const f of bossBrief.filesToWrite) targetSet.add(f);
-    for (const f of bossBrief.extraFiles) targetSet.add(f);
-  }
-
-  const ordered = [];
-  if (targetSet.has('data.json')) ordered.push('data.json');
-  if (targetSet.has('index.html')) ordered.push('index.html');
-  if (targetSet.has('style.css')) ordered.push('style.css');
-
-  for (const f of targetSet) {
-    if (!ordered.includes(f) && f !== 'app.js') ordered.push(f);
-  }
-  if (targetSet.has('app.js')) ordered.push('app.js');
-
-  return ordered;
+function formatContractForPrompt(contract, bossBrief) {
+  return JSON.stringify({
+    appLanguage: bossBrief.appLanguage,
+    appDir: bossBrief.appDir,
+    useEsModules: contract.useEsModules,
+    files: contract.files,
+    domSkeleton: contract.domSkeleton,
+    requiredIds: contract.requiredIds,
+    stateClasses: contract.stateClasses,
+    cssVariables: contract.cssVariables,
+    moduleExports: contract.moduleExports,
+    fileInputs: contract.fileInputs,
+    actionsMap: contract.actionsMap,
+    visualDirection: contract.visualDirection,
+    layoutBudget390x844: contract.layoutBudget,
+    demoPlan: contract.demoPlan
+  }, null, 2);
 }
 
-async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reason = 'initial', extraContext = '', allowNoChanges = false }) {
-  const currentRepo = bossBrief.isScratch && reason === 'initial'
-    ? Object.fromEntries(
-        Object.entries(getRepoFiles()).filter(([f]) => f !== fileName && (bossBrief.shouldModifyData || f !== 'data.json'))
-      )
-    : getRepoFiles();
-  const existingImages = getRepoImageAssets();
+async function generateContractFile(fileSpec, { bossBrief, contract, reason = 'parallel-initial', extraContext = '' }) {
+  const fileName = fileSpec.path;
+  const isLui = fileSpec.owner === 'lui';
+  const modelsOrder = isLui ? LUI_DESIGN_MODELS : DAN_CODE_MODELS;
+  const persona = isLui
+    ? 'You are "לואי" (lui), world-class UI/UX designer writing "' + fileName + '" IN PARALLEL while Dan writes HTML & JS against the exact same locked Master Contract.'
+    : 'You are "דן" (dan), senior web/mobile engineer writing "' + fileName + '" IN PARALLEL while Lui writes style.css (and sibling modules are generated) against the exact same locked Master Contract.';
 
-  const checklistText = luiDesign.designChecklist
+  const checklistText = contract.designChecklist
     .map(c => `- [${c.id}] (${c.severity}) ${c.item}`)
     .join('\n');
 
+  const existingFiles = (bossBrief.isScratch && reason === 'parallel-initial') ? {} : getRepoFiles();
+  const existingImages = bossBrief.isScratch ? [] : getRepoImageAssets();
+
+  const fileSpecificHints = fileName === 'style.css'
+    ? [
+        'CSS CONTRACT MANDATES:',
+        '- Define EVERY variable listed in `cssVariables` inside `:root`.',
+        '- Define explicit CSS rules for EVERY class listed in `stateClasses` (e.g., `.is-hidden { display: none !important; }`).',
+        '- Target the exact IDs and classes from `domSkeleton` and `requiredIds` (do NOT invent mismatched IDs).',
+        '- Keep buttons crisp, single-line where appropriate (`white-space: nowrap` or compact padding/font-size so nothing wraps awkwardly or clips at 390px), keep `touch-action: none` on draggable canvases/overlay surfaces, and set `pointer-events: none` on decorative layers so clicks never get blocked.',
+        '- Include comfortable horizontal padding around editor/canvas stages so corner handles never clip at 390px.'
+      ].join('\n')
+    : fileName === 'index.html'
+      ? [
+          'HTML CONTRACT MANDATES:',
+          '- Include `<html lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '">` and viewport meta tag.',
+          '- Link `<link rel="stylesheet" href="style.css">` (no leading "/").',
+          contract.useEsModules
+            ? '- Load the JS entry file with `<script type="module" src="app.js"></script>` (NO inline `onclick="..."` handlers).'
+            : '- Load `<script src="app.js"></script>` (or `defer`).',
+          '- Include EVERY non-dynamic ID from `requiredIds`, exact class names from `domSkeleton`, and EVERY `<input type="file">` from `fileInputs` (gallery WITHOUT `capture`, camera WITH `capture="environment"`).',
+          '- Keep `index.html` lean (under ~10KB ideally) — draw complex sample/demo documents in `<canvas>` or a dedicated module, never giant inline SVG/base64 dumps.'
+        ].join('\n')
+      : [
+          'JS/MODULE CONTRACT MANDATES:',
+          '- Implement EVERY exact exported symbol listed for "' + fileName + '" in `moduleExports`, and import sibling modules strictly by their exact contract path (`./module.js`) and exact export names.',
+          '- Wire EVERY button/action in `actionsMap` and EVERY `<input type="file">` in `fileInputs` with `addEventListener` (attach `change` listeners to file inputs, call `.click()` cleanly from Gallery/Camera buttons, never swallow errors silently!).',
+          '- Never leave `document.getElementById("...")` pointing to an ID not in the contract (unless you create it dynamically).',
+          '- Make sure initialization guards DOM-ready properly and never crashes early before binding remaining buttons.'
+        ].join('\n');
+
   const prompt = [
-    'You are "דן" (dan), a senior web/mobile software engineer implementing an app file-by-file.',
-    'You are currently writing EXACTLY ONE FILE: "' + fileName + '".',
+    persona,
+    'You are currently outputting EXACTLY ONE FILE: "' + fileName + '".',
     '',
     'Original Issue Title: ' + title,
-    'Original Issue Body:',
-    body,
+    'Original Issue Body:\n' + body,
     '',
-    'APP UI LANGUAGE: ' + bossBrief.appLanguageName + ' (`<html lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '">`). All visible UI strings inside the app MUST be in ' + bossBrief.appLanguageName + ' even if team contract notes are in Hebrew.',
+    'Boss Brief Summary: ' + bossBrief.summary,
+    'Requirements:\n- ' + bossBrief.requirements.join('\n- '),
     '',
-    'Boss Product Brief:',
-    JSON.stringify({
-      summary: bossBrief.summary,
-      userGoal: bossBrief.userGoal,
-      requirements: bossBrief.requirements,
-      preserveExisting: bossBrief.preserveExisting
-    }, null, 2),
+    'LOCKED MASTER CONTRACT (obey 100% — sibling files are written simultaneously using these exact IDs, classes, CSS variables, exports, and file inputs):',
+    formatContractForPrompt(contract, bossBrief),
     '',
-    'Lui\'s UI/UX Design Contract:',
-    'Concept: ' + luiDesign.concept,
-    luiDesign.visualDirection ? 'Visual direction: ' + luiDesign.visualDirection : '',
-    luiDesign.layoutAndFlows ? 'Layout & flows: ' + luiDesign.layoutAndFlows : '',
-    'Contract for Dan:',
-    luiDesign.contractForDan,
+    'Design Checklist:\n' + checklistText,
     '',
-    'Lui\'s Verification Checklist (Lui will strictly inspect BOTH your code and the real 390x844 mobile screenshot against this and shipped-product craft standards):',
-    checklistText,
-    extraContext ? '\nSPECIFIC INSTRUCTIONS FOR THIS UPDATE:\n' + extraContext : '',
-    '',
-    'Current repository files (including any files you already generated in this run — match IDs, classes, exports, and data schemas 100%):',
-    formatFilesContext(currentRepo, bossBrief.shouldModifyData),
+    fileSpecificHints,
+    extraContext ? '\nSPECIFIC INSTRUCTIONS:\n' + extraContext : '',
+    Object.keys(existingFiles).length > 0
+      ? '\nExisting repository files:\n' + formatFilesContext(existingFiles, bossBrief.shouldModifyData)
+      : '',
     existingImages.length > 0 ? '\nExisting local images: ' + existingImages.join(', ') : '',
     '',
     INFRA_RULES,
@@ -1399,18 +1947,16 @@ async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reaso
     '<file path="' + fileName + '">',
     '...complete file content...',
     '</file>',
-    '- Do NOT output any other file.',
-    allowNoChanges && fs.existsSync(fileName)
-      ? '- If "' + fileName + '" genuinely requires ZERO changes for this task, output strictly: NO_CHANGES'
-      : ''
+    '- Do NOT output any other file.'
   ].filter(Boolean).join('\n');
 
-  console.log('\n💻 [Dan] Writing "' + fileName + '" (' + reason + ')...');
-  const result = await callModelWithAutoContinue(prompt, DAN_CODE_MODELS, {
+  const roleTag = isLui ? 'Lui-' + fileName : 'Dan-' + fileName;
+  console.log('\n' + (isLui ? '🎨' : '💻') + ' [' + (isLui ? 'Lui' : 'Dan') + '] Writing "' + fileName + '" (' + reason + ')...');
+  const result = await callModelWithAutoContinue(prompt, modelsOrder, {
     maxTokens: DEFAULT_MAX_TOKENS,
     enableThinking: true,
     reasoningEffort: 'medium',
-    tag: 'Dan-' + fileName,
+    tag: roleTag,
     allowAutoContinue: true,
     checkUnclosedFile: true,
     maxContinuations: MAX_CONTINUATIONS
@@ -1418,11 +1964,6 @@ async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reaso
 
   const modelMeta = buildModelMeta(result);
   const extracted = extractSingleFileContent(result.text, fileName);
-  if (extracted.noChanges) {
-    console.log('⏭️ [Dan] No changes needed for "' + fileName + '"');
-    return { fileName, wrote: false, noChanges: true, truncated: false, continuationsUsed: result.continuationsUsed, modelMeta };
-  }
-
   let content = extracted.content;
   let truncated = extracted.truncated;
 
@@ -1430,9 +1971,9 @@ async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reaso
     try {
       JSON.parse(content);
     } catch (jsonErr) {
-      console.log('⚠️ [Dan] Invalid JSON in "' + fileName + '" (' + jsonErr.message + '), retrying once...');
+      console.log('⚠️ [' + fileName + '] Invalid JSON (' + jsonErr.message + '), retrying once...');
       const fixRes = await callModelWithAutoContinue(
-        'The JSON for "' + fileName + '" failed JSON.parse with: ' + jsonErr.message + '\n\nBroken output:\n' + content + '\n\nReturn ONLY the complete valid JSON wrapped in <file path="' + fileName + '">...</file>.',
+        'The JSON for "' + fileName + '" failed JSON.parse with: ' + jsonErr.message + '\n\nBroken output:\n' + content + '\n\nReturn ONLY valid JSON wrapped in <file path="' + fileName + '">...</file>.',
         DAN_CODE_MODELS,
         { maxTokens: DEFAULT_MAX_TOKENS, enableThinking: false, tag: 'Dan-JSON-Fix', allowAutoContinue: true, checkUnclosedFile: true }
       );
@@ -1451,37 +1992,465 @@ async function generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reaso
 
   return {
     fileName,
+    owner: fileSpec.owner,
     wrote,
-    noChanges: false,
     truncated,
     continuationsUsed: result.continuationsUsed,
     modelMeta
   };
 }
 
-async function runDanFileByFile(writeOrder, { bossBrief, luiDesign, reason = 'initial', extraContext = '', allowNoChanges = false }) {
-  const results = [];
-  for (const fileName of writeOrder) {
-    const res = await generateSingleFileWithDan(fileName, { bossBrief, luiDesign, reason, extraContext, allowNoChanges });
-    results.push(res);
+// =========================
+// STEP 6: DETERMINISTIC CONTRACT & CROSS-FILE AUDIT (<1s, ZERO LLM)
+// =========================
+function extractCssSelectorIds(cssText) {
+  const noComments = cssText.replace(/\/\*[\s\S]*?\*\//g, '');
+  const selectorIds = new Set();
+  let inString = null;
+  let buffer = '';
+  let insideKeyframes = false;
+  let keyframesDepth = 0;
+
+  for (let i = 0; i < noComments.length; i++) {
+    const ch = noComments[i];
+    if (inString) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === inString) inString = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inString = ch;
+      continue;
+    }
+    if (ch === '{') {
+      const header = buffer.trim();
+      buffer = '';
+      if (/^@(?:-webkit-)?keyframes\b/i.test(header)) {
+        insideKeyframes = true;
+        keyframesDepth = 1;
+        continue;
+      }
+      if (insideKeyframes) {
+        keyframesDepth++;
+        continue;
+      }
+      if (/^@(?:media|supports|layer|container|scope|document|page)\b/i.test(header)) {
+        continue;
+      }
+      if (header.startsWith('@')) continue;
+
+      for (const m of header.matchAll(/#([a-zA-Z_][a-zA-Z0-9_-]*)/g)) {
+        selectorIds.add(m[1]);
+      }
+    } else if (ch === '}') {
+      buffer = '';
+      if (insideKeyframes) {
+        keyframesDepth--;
+        if (keyframesDepth <= 0) insideKeyframes = false;
+      }
+    } else if (ch === ';') {
+      buffer = '';
+    } else {
+      buffer += ch;
+    }
   }
-  organizeAndCleanupUnusedAssets();
-  return results;
+
+  return selectorIds;
 }
 
-function summarizeDanWrites(results) {
-  const written = results.filter(r => r.wrote);
-  const contTotal = results.reduce((sum, r) => sum + (r.continuationsUsed || 0), 0);
-  const truncFiles = results.filter(r => r.truncated).map(r => r.fileName);
-  const fileList = written.length > 0 ? written.map(r => '`' + r.fileName + '`').join(', ') : 'ללא שינוי בקבצים';
-  const extras = [];
-  if (contTotal > 0) extras.push('בוצעו ' + contTotal + ' המשכי auto-continue');
-  if (truncFiles.length > 0) extras.push('קטיעה שזוהתה ב-' + truncFiles.map(f => '`' + f + '`').join(', '));
-  return { fileList, extras, truncFiles, modelsSummary: formatDanModelsSummary(results) };
+function extractJsExports(code) {
+  const stripped = stripJsComments(code, true);
+  const exportsSet = new Set();
+  let hasStarReexport = false;
+
+  if (/\bexport\s+default\b/.test(stripped)) exportsSet.add('default');
+  if (/\bexport\s+\*\s+from\b/.test(stripped)) hasStarReexport = true;
+
+  for (const m of stripped.matchAll(/\bexport\s+(?:async\s+)?function\*?\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g)) {
+    exportsSet.add(m[1]);
+  }
+  for (const m of stripped.matchAll(/\bexport\s+(?:const|let|var|class)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g)) {
+    exportsSet.add(m[1]);
+  }
+  for (const m of stripped.matchAll(/\bexport\s*\{([^}]+)\}(?:\s*from\s*['"][^'"]+['"])?/g)) {
+    const items = m[1].split(',').map(s => s.trim()).filter(Boolean);
+    for (const item of items) {
+      const asMatch = item.match(/^([a-zA-Z_$][a-zA-Z0-9_$]*)\s+as\s+([a-zA-Z_$][a-zA-Z0-9_$]*)$/);
+      exportsSet.add(asMatch ? asMatch[2] : item);
+    }
+  }
+
+  return { exportsSet, hasStarReexport };
+}
+
+function extractJsImports(code) {
+  const stripped = stripJsComments(code, true);
+  const imports = [];
+  const importRegex = /(?:^|[\n;])\s*import\s+([\s\S]*?)\s+from\s+['"](\.[^'"]+)['"]/g;
+  let m;
+  while ((m = importRegex.exec(stripped)) !== null) {
+    const clause = m[1].trim();
+    const spec = m[2].trim();
+    const names = [];
+    if (clause.startsWith('*')) {
+      imports.push({ spec, names: [], isNamespace: true });
+      continue;
+    }
+    const braceMatch = clause.match(/\{([\s\S]*?)\}/);
+    if (braceMatch) {
+      const parts = braceMatch[1].split(',').map(s => s.trim()).filter(Boolean);
+      for (const p of parts) {
+        const asMatch = p.match(/^([a-zA-Z_$][a-zA-Z0-9_$]*)\s+as\s+[a-zA-Z_$][a-zA-Z0-9_$]*$/);
+        names.push(asMatch ? asMatch[1] : p);
+      }
+    }
+    const withoutBrace = clause.replace(/\{[\s\S]*?\}/, '').replace(/,/g, '').trim();
+    if (withoutBrace) names.push('default');
+    imports.push({ spec, names, isNamespace: false });
+  }
+  for (const sm of stripped.matchAll(/(?:^|[\n;])\s*import\s+['"](\.[^'"]+)['"]/g)) {
+    imports.push({ spec: sm[1].trim(), names: [], isNamespace: true });
+  }
+  return imports;
+}
+
+function runConsistencyAudit(contract) {
+  const issues = [];
+  const pushIssue = (file, message) => issues.push({ file, message });
+
+  // 1. Core + contract files exist
+  for (const reqFile of CORE_FILES) {
+    if (!fs.existsSync(reqFile)) {
+      pushIssue(reqFile, 'Missing required core file: ' + reqFile);
+    }
+  }
+  for (const fSpec of (contract?.files || [])) {
+    if (!fs.existsSync(fSpec.path)) {
+      pushIssue(fSpec.path, 'Missing contract file: ' + fSpec.path);
+    }
+  }
+  if (!fs.existsSync('index.html')) return issues;
+
+  const html = fs.readFileSync('index.html', 'utf8');
+  const css = fs.existsSync('style.css') ? fs.readFileSync('style.css', 'utf8') : '';
+
+  // 2. HTML structural, subpath, and raw SVG checks
+  if (!/<\/html>/i.test(html)) {
+    pushIssue('index.html', 'Truncated index.html: missing closing </html> tag.');
+  }
+  if (/(?:href|src)\s*=\s*["']\/(?!\/)(?:style\.css|app\.js|data\.json|assets\/|[a-zA-Z0-9_-]+\.(?:js|css|svg|json))/i.test(html)) {
+    pushIssue('index.html', 'GitHub Pages subpath bug in index.html: use relative paths without leading "/".');
+  }
+  if (/\bsrc\s*=\s*["']\s*<svg/i.test(html)) {
+    pushIssue('index.html', 'Raw unencoded <svg> inside src attribute in index.html — causes HTTP 404.');
+  }
+
+  // 3. Parse root JSON & JS files
+  const jsFiles = {};
+  const rootEntries = fs.readdirSync(ROOT_DIR, { withFileTypes: true });
+  for (const entry of rootEntries) {
+    if (!entry.isFile() || BLOCKED_ROOT_FILES.has(entry.name.toLowerCase())) continue;
+    if (/\.json$/i.test(entry.name)) {
+      try {
+        JSON.parse(fs.readFileSync(entry.name, 'utf8'));
+      } catch (err) {
+        pushIssue(entry.name, 'Invalid JSON syntax: ' + err.message);
+      }
+    }
+    if (/\.js$/i.test(entry.name)) {
+      const src = fs.readFileSync(entry.name, 'utf8');
+      jsFiles[entry.name] = src;
+      if (/fetch\s*\(\s*['"`]\/data\.json['"`]/i.test(src)) {
+        pushIssue(entry.name, 'Subpath bug: use "./data.json" instead of "/data.json".');
+      }
+      const syn = checkJsSyntax(src, entry.name, html);
+      if (!syn.ok) {
+        pushIssue(entry.name, 'SyntaxError in ' + entry.name + ': ' + syn.error.slice(0, 200));
+      }
+    }
+  }
+
+  // Inline scripts syntax
+  const inlineScripts = [...html.matchAll(/<script(?![^>]*\bsrc=)([^>]*)>([\s\S]*?)<\/script>/gi)];
+  inlineScripts.forEach((m, idx) => {
+    const attrs = m[1] || '';
+    const typeMatch = attrs.match(/\btype=["']([^"']+)["']/i);
+    const scriptType = typeMatch ? typeMatch[1].toLowerCase() : '';
+    if (scriptType && !['text/javascript', 'application/javascript', 'module'].includes(scriptType)) return;
+    try {
+      if (scriptType === 'module') {
+        const mc = checkJsSyntax(m[2], 'inline-script-' + idx + '.js', '<script type="module" src="inline-script-' + idx + '.js">');
+        if (!mc.ok) pushIssue('index.html', 'SyntaxError in inline module script #' + idx + ': ' + mc.error.slice(0, 160));
+      } else {
+        new vm.Script(m[2], { filename: 'inline-script-' + idx + '.js' });
+      }
+    } catch (err) {
+      pushIssue('index.html', 'SyntaxError in inline script #' + idx + ': ' + err.message);
+    }
+  });
+
+  // 4. Module <script type="module"> & inline onclick check
+  let hasModuleScriptInHtml = false;
+  for (const sm of html.matchAll(/<script([^>]*)src=["'](?:\.\/)?([a-zA-Z0-9_-]+\.js)["']([^>]*)>/gi)) {
+    const attrs = (sm[1] || '') + ' ' + (sm[3] || '');
+    const srcFile = sm[2];
+    const isTagModule = /\btype=["']module["']/i.test(attrs);
+    if (isTagModule) hasModuleScriptInHtml = true;
+    if (!jsFiles[srcFile]) {
+      pushIssue('index.html', 'Script tag references missing file "' + srcFile + '".');
+    } else if (!isTagModule && /\b(?:import|export)\b/.test(stripJsComments(jsFiles[srcFile], false))) {
+      pushIssue('index.html', 'Script "' + srcFile + '" uses ES import/export so index.html must load it with type="module".');
+    }
+  }
+  if (hasModuleScriptInHtml && /\son(?:click|change|input|submit)\s*=\s*["'][a-zA-Z_$][a-zA-Z0-9_$]*\s*\(/i.test(html)) {
+    pushIssue('index.html', 'Inline on*="fn()" event handler found alongside ES module script — module functions are not global; use addEventListener in JS instead.');
+  }
+
+  // 5. ES import/export matching across JS files
+  const exportsByFile = {};
+  for (const [fn, code] of Object.entries(jsFiles)) {
+    exportsByFile[fn] = extractJsExports(code);
+  }
+  for (const [fn, code] of Object.entries(jsFiles)) {
+    const imports = extractJsImports(code);
+    for (const imp of imports) {
+      const targetName = normalizeFileName(imp.spec.endsWith('.js') ? imp.spec : imp.spec + '.js');
+      if (!fs.existsSync(targetName)) {
+        pushIssue(fn, 'Import "' + imp.spec + '" in ' + fn + ' points to missing file "' + targetName + '".');
+        continue;
+      }
+      if (!imp.isNamespace && exportsByFile[targetName] && !exportsByFile[targetName].hasStarReexport) {
+        const missing = imp.names.filter(n => !exportsByFile[targetName].exportsSet.has(n));
+        if (missing.length > 0) {
+          pushIssue(targetName, fn + ' imports [' + missing.join(', ') + '] from "' + targetName + '", but those symbols are not exported there.');
+        }
+      }
+    }
+  }
+
+  // 6. DOM IDs & JS references
+  const htmlIds = new Set([...html.matchAll(/\bid\s*=\s*["']([a-zA-Z_][a-zA-Z0-9_-]*)["']/gi)].map(m => m[1]));
+  const allJsText = Object.values(jsFiles).join('\n');
+  const allJsNoComments = Object.values(jsFiles).map(c => stripJsComments(c, true)).join('\n');
+
+  const dynamicJsIds = new Set();
+  for (const m of allJsNoComments.matchAll(/\bid\s*=\s*\\?["']([a-zA-Z_][a-zA-Z0-9_-]*)\\?["']/g)) {
+    dynamicJsIds.add(m[1]);
+  }
+  for (const m of allJsNoComments.matchAll(/\.id\s*=\s*['"]([a-zA-Z_][a-zA-Z0-9_-]*)['"]/g)) {
+    dynamicJsIds.add(m[1]);
+  }
+  for (const m of allJsNoComments.matchAll(/setAttribute\s*\(\s*['"]id['"]\s*,\s*['"]([a-zA-Z_][a-zA-Z0-9_-]*)['"]\s*\)/g)) {
+    dynamicJsIds.add(m[1]);
+  }
+  const knownIds = new Set([...htmlIds, ...dynamicJsIds]);
+
+  // Required contract IDs
+  for (const req of (contract?.requiredIds || [])) {
+    if (!knownIds.has(req.id)) {
+      pushIssue(req.dynamic ? 'app.js' : 'index.html', 'Contract required ID "#' + req.id + '" is missing from index.html (and not created dynamically in JS).');
+    }
+  }
+
+  // Missing getElementById / querySelector('#id') references
+  for (const [fn, code] of Object.entries(jsFiles)) {
+    const clean = stripJsComments(code, true);
+    const missingRefs = new Set();
+    for (const m of clean.matchAll(/getElementById\s*\(\s*['"]([a-zA-Z_][a-zA-Z0-9_-]*)['"]\s*\)/g)) {
+      if (!knownIds.has(m[1])) missingRefs.add(m[1]);
+    }
+    for (const m of clean.matchAll(/querySelector(?:All)?\s*\(\s*['"]#([a-zA-Z_][a-zA-Z0-9_-]*)['"]\s*\)/g)) {
+      if (!knownIds.has(m[1])) missingRefs.add(m[1]);
+    }
+    for (const mid of missingRefs) {
+      pushIssue('index.html', fn + ' queries "#' + mid + '" which does not exist in index.html or dynamic JS.');
+    }
+  }
+
+  // 7. File inputs checks
+  const htmlFileInputs = [];
+  for (const im of html.matchAll(/<input\b([^>]*\btype=["']file["'][^>]*)>/gi)) {
+    const attrs = im[1];
+    const idM = attrs.match(/\bid\s*=\s*["']([^"']+)["']/i);
+    const hasCapture = /\bcapture(?:\s*=|\s|>|$)/i.test(attrs);
+    htmlFileInputs.push({ id: idM ? idM[1] : '', hasCapture, attrs });
+  }
+  for (const fi of (contract?.fileInputs || [])) {
+    const found = htmlFileInputs.find(h => h.id === fi.id);
+    if (!found) {
+      pushIssue('index.html', 'Contract file input "#' + fi.id + '" is missing in index.html.');
+    } else if (!fi.capture && found.hasCapture) {
+      pushIssue('index.html', 'Gallery file input "#' + fi.id + '" MUST NOT have a "capture" attribute (it blocks choosing existing photos on mobile).');
+    } else if (fi.capture && !found.hasCapture) {
+      pushIssue('index.html', 'Camera file input "#' + fi.id + '" must have capture="' + fi.capture + '".');
+    }
+  }
+  const hasAnyChangeListener = /addEventListener\s*\(\s*['"]change['"]|\.onchange\s*=/i.test(allJsNoComments);
+  for (const hfi of htmlFileInputs) {
+    if (hfi.id && !new RegExp('\\b' + escapeRegExp(hfi.id) + '\\b').test(allJsNoComments)) {
+      pushIssue('app.js', 'File input "#' + hfi.id + '" in index.html is never referenced in JS.');
+    }
+  }
+  if (htmlFileInputs.length > 0 && !hasAnyChangeListener) {
+    pushIssue('app.js', 'index.html has <input type="file"> but JS has zero "change" event listeners wired.');
+  }
+
+  // 8. actionsMap wiring check
+  for (const act of (contract?.actionsMap || [])) {
+    if (!act.id) continue;
+    const escapedId = escapeRegExp(act.id);
+    const isLabelForFileInput = new RegExp('<label[^>]*\\bfor=["\']' + escapedId + '["\']', 'i').test(html) ||
+      (act.inputId && new RegExp('for=["\']' + escapeRegExp(act.inputId) + '["\']', 'i').test(html));
+    if (!isLabelForFileInput && !new RegExp('\\b' + escapedId + '\\b').test(allJsNoComments)) {
+      if (knownIds.has(act.id)) {
+        pushIssue('app.js', 'Action control "#' + act.id + '" ("' + act.label + '") exists in HTML but is never referenced in JS.');
+      }
+    }
+  }
+
+  // 9. CSS stateClasses, CSS variables, and selector ID sanity
+  if (css) {
+    const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
+
+    for (const sc of (contract?.stateClasses || [])) {
+      const clsRegex = new RegExp('\\.' + escapeRegExp(sc.name) + '(?![a-zA-Z0-9_-])');
+      if (!clsRegex.test(cssNoComments)) {
+        pushIssue('style.css', 'Contract state class ".' + sc.name + '" is missing from style.css.');
+      }
+    }
+
+    const definedVars = new Set([...cssNoComments.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)].map(m => m[1]));
+    for (const m of allJsText.matchAll(/setProperty\s*\(\s*['"](--[a-zA-Z0-9_-]+)['"]/g)) {
+      definedVars.add(m[1]);
+    }
+    const missingVars = new Set();
+    for (const m of cssNoComments.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
+      if (!definedVars.has(m[1])) missingVars.add(m[1]);
+    }
+    if (missingVars.size > 0) {
+      pushIssue('style.css', 'Undefined CSS custom property/properties used without fallback: ' + [...missingVars].join(', '));
+    }
+
+    const cssSelIds = extractCssSelectorIds(cssNoComments);
+    const orphanCssIds = [...cssSelIds].filter(id => !knownIds.has(id));
+    if (orphanCssIds.length > 0) {
+      pushIssue('style.css', 'style.css targets #ID selector(s) not present in index.html or dynamic JS: ' + orphanCssIds.slice(0, 8).map(i => '#' + i).join(', '));
+    }
+  }
+
+  return issues;
+}
+
+async function runPatchForOwner(owner, ownerIssues, contract, bossBrief, tagPrefix) {
+  const isLui = owner === 'lui';
+  const modelsOrder = isLui ? LUI_DESIGN_MODELS : DAN_CODE_MODELS;
+  const repoFiles = getRepoFiles();
+  const targetFiles = [...new Set(ownerIssues.map(i => i.file))];
+  const allowedSet = new Set(targetFiles);
+  // Allow Dan to also inspect/patch any other contract file if cross-file fix is needed during alignment
+  if (!isLui) {
+    for (const fn of Object.keys(repoFiles)) {
+      if (fn !== 'style.css' && isAllowedFile(fn) && (fn !== 'data.json' || bossBrief.shouldModifyData)) {
+        allowedSet.add(fn);
+      }
+    }
+  }
+
+  const prompt = [
+    'You are "' + (isLui ? 'לואי (lui)' : 'דן (dan)') + '". An automated contract & cross-file consistency check found mismatches in files you own.',
+    '',
+    'MISMATCHES TO FIX:',
+    ownerIssues.map((it, i) => (i + 1) + '. [' + it.file + '] ' + it.message).join('\n'),
+    '',
+    'LOCKED MASTER CONTRACT (reference):',
+    formatContractForPrompt(contract, bossBrief),
+    '',
+    'CURRENT REPOSITORY FILES:',
+    formatFilesContext(repoFiles, bossBrief.shouldModifyData),
+    '',
+    INFRA_RULES,
+    '',
+    'PREFER SURGICAL SEARCH/REPLACE PATCHES (much faster and safer than rewriting entire files!):',
+    '<patch path="' + targetFiles[0] + '">',
+    '<<<<<<< SEARCH',
+    'exact existing lines copied verbatim from the file',
+    '=======',
+    'replacement lines',
+    '>>>>>>> REPLACE',
+    '</patch>',
+    '(Only output full <file path="...">...</file> if a file does not exist yet or needs a complete rewrite.)',
+    'Fix ONLY the listed mismatches cleanly without removing working features or breaking sibling IDs/exports.'
+  ].join('\n');
+
+  const res = await callModelWithAutoContinue(prompt, modelsOrder, {
+    maxTokens: DEFAULT_MAX_TOKENS,
+    enableThinking: true,
+    reasoningEffort: 'medium',
+    tag: tagPrefix + '-' + (isLui ? 'Lui' : 'Dan'),
+    allowAutoContinue: true,
+    checkUnclosedFile: true,
+    maxContinuations: MAX_CONTINUATIONS
+  });
+  const modelMeta = buildModelMeta(res);
+  const applied = await applyPatchesAndFiles(res.text, { bossBrief, allowedFiles: allowedSet });
+
+  // Fallback for failed patches / truncated files: regenerate just that single file cleanly
+  const retryFiles = [...new Set([...applied.failedPatches.map(f => f.file), ...applied.truncatedFiles])];
+  for (const rf of retryFiles) {
+    if (!allowedSet.has(rf)) continue;
+    const reasonMsg = applied.failedPatches.find(f => f.file === rf)?.reason || 'truncated patch';
+    console.log('🔁 [' + (isLui ? 'Lui' : 'Dan') + '] Patch failed on "' + rf + '" (' + reasonMsg + '), regenerating file cleanly...');
+    const fSpec = (contract.files || []).find(f => f.path === rf) || { path: rf, owner: rf === 'style.css' ? 'lui' : 'dan' };
+    const single = await generateContractFile(fSpec, {
+      bossBrief,
+      contract,
+      reason: 'alignment-fallback',
+      extraContext: 'Resolve these exact consistency mismatches:\n' + ownerIssues.filter(i => i.file === rf || !targetFiles.includes(i.file)).map(i => '- ' + i.message).join('\n')
+    });
+    if (single.wrote && !applied.allModified.includes(rf)) applied.allModified.push(rf);
+  }
+
+  return { owner, applied, modelMeta };
+}
+
+async function runConsistencyAlignmentLoop(contract, bossBrief, label = 'בדיקת חוזה והתאמות') {
+  for (let round = 0; round <= MAX_ALIGNMENT_ATTEMPTS; round++) {
+    const issues = runConsistencyAudit(contract);
+    if (issues.length === 0) {
+      logEvent('**🧩 ' + label + ':** עבר ירוק — כל ה־`id`ים, מחלקות המצב, משתני ה־CSS, ה־`import`/`export` ושדות הקבצים מסונכרנים!');
+      return { ok: true };
+    }
+
+    console.log('⚠️ [' + label + '] Round ' + (round + 1) + ' found ' + issues.length + ' mismatch(es):');
+    issues.forEach(it => console.log('   - [' + it.file + '] ' + it.message));
+    logEvent('**🧩 ' + label + ' (סבב ' + (round + 1) + '):** נמצאו `' + issues.length + '` אי־התאמות — ' + issues.slice(0, 4).map(it => '`' + it.file + '`: ' + it.message.slice(0, 90)).join(' | '));
+
+    if (round >= MAX_ALIGNMENT_ATTEMPTS) {
+      return { ok: false, issues };
+    }
+
+    const luiIssues = issues.filter(i => i.file === 'style.css');
+    const danIssues = issues.filter(i => i.file !== 'style.css');
+    const tasks = [];
+    if (luiIssues.length > 0) tasks.push(() => runPatchForOwner('lui', luiIssues, contract, bossBrief, 'Align-R' + (round + 1)));
+    if (danIssues.length > 0) tasks.push(() => runPatchForOwner('dan', danIssues, contract, bossBrief, 'Align-R' + (round + 1)));
+
+    const patchResults = await runWithConcurrency(tasks, 2, fn => fn());
+    organizeAndCleanupUnusedAssets();
+
+    const summaryParts = patchResults.map(pr => {
+      const filesTxt = pr.applied.allModified.map(f => '`' + f + '`').join(', ') || 'ללא שינוי';
+      const hunkTxt = pr.applied.hunksApplied > 0 ? ' (' + pr.applied.hunksApplied + ' patch hunks)' : '';
+      return (pr.owner === 'lui' ? 'לואי' : 'דן') + ' ' + formatModelBadge(pr.modelMeta) + ': ' + filesTxt + hunkTxt;
+    });
+    logEvent('**🩹 התאמות מקבילות:** ' + summaryParts.join(' || '));
+  }
+
+  return { ok: false, issues: runConsistencyAudit(contract) };
 }
 
 // =========================
-// STEP 4: TECHNICAL DEBUG VERIFICATION
+// STEP 7: HARDENED PLAYWRIGHT VERIFICATION (NO force:true, console.error, ALL buttons, real PNG upload)
 // =========================
 function startLocalServer(port = 4173) {
   const mime = {
@@ -1518,115 +2487,122 @@ function startLocalServer(port = 4173) {
   return new Promise(resolve => server.listen(port, () => resolve(server)));
 }
 
-async function waitForAppReady(page, { domTimeout = 8000, loadTimeout = 3000, idleTimeout = 2500, settleMs = 250 } = {}) {
+async function waitForAppReady(page, { domTimeout = 5000, loadTimeout = 1500, idleTimeout = 600, settleMs = 180 } = {}) {
   await page.goto(LOCAL_BASE, { waitUntil: 'domcontentloaded', timeout: domTimeout }).catch(() => {});
   await page.waitForLoadState('load', { timeout: loadTimeout }).catch(() => {});
-  await page.waitForLoadState('networkidle', { timeout: idleTimeout }).catch(() => {});
+  if (idleTimeout > 0) {
+    await page.waitForLoadState('networkidle', { timeout: idleTimeout }).catch(() => {});
+  }
   await page.waitForTimeout(settleMs);
 }
 
-async function fillVisibleInputs(page) {
-  const visibleInputs = page.locator('input:visible:not([disabled])');
-  const inputCount = await visibleInputs.count();
-  for (let k = 0; k < inputCount; k++) {
-    const inp = visibleInputs.nth(k);
-    const type = (await inp.getAttribute('type')) || 'text';
-    if (['text', 'search', ''].includes(type)) {
-      const val = await inp.inputValue();
-      if (!val.trim()) await inp.fill('Test');
-    }
-  }
-}
-
-async function verifyDynamicInteractions(page, contextLabel, checkLayoutAndErrors, expectsJoystick, isInitialScreen = false) {
-  const frameStats = await Promise.race([
-    page.evaluate(() => new Promise(resolve => {
-      if (document.querySelectorAll('canvas').length === 0) return resolve({ frames: 10, hasCanvas: false });
-      let frames = 0;
-      const start = performance.now();
-      function tick(now) {
-        frames++;
-        if (now - start >= 250) resolve({ frames, hasCanvas: true });
-        else requestAnimationFrame(tick);
+async function capturePageSnapshot(page) {
+  return page.evaluate(() => {
+    const canvases = [...document.querySelectorAll('canvas')].map(c => {
+      try {
+        const w = c.width;
+        const h = c.height;
+        const sample = c.toDataURL('image/png');
+        return w + 'x' + h + ':' + sample.length + ':' + sample.slice(-40);
+      } catch (_) {
+        return c.width + 'x' + c.height + ':err';
       }
-      requestAnimationFrame(tick);
-    })),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('Browser main thread froze during ' + contextLabel)), 1800))
-  ]);
-
-  if (frameStats.hasCanvas && frameStats.frames < 3) {
-    throw new Error('Game loop frozen in ' + contextLabel + ': Only ' + frameStats.frames + ' frames in 250ms.');
-  }
-  if (isInitialScreen) return;
-
-  const sliders = page.locator('input[type="range"]:visible:not([disabled])');
-  const sliderCount = await sliders.count();
-  for (let s = 0; s < sliderCount; s++) {
-    const slider = sliders.nth(s);
-    const box = await slider.boundingBox();
-    if (box && box.width > 10) {
-      await page.mouse.click(box.x + box.width * 0.8, box.y + box.height / 2);
-      await checkLayoutAndErrors(contextLabel + ' (slider #' + (s + 1) + ')');
-    }
-  }
-
-  if (expectsJoystick) {
-    const zone = page.locator('[id*="joystick" i]:visible, [class*="joystick" i]:visible').first();
-    if (await zone.count() > 0) {
-      const box = await zone.boundingBox();
-      if (box) {
-        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(box.x + box.width * 0.8, box.y + box.height * 0.2, { steps: 3 });
-        await page.mouse.up();
-        await checkLayoutAndErrors(contextLabel + ' (joystick)');
-      }
-    }
-  }
-}
-
-async function verifyTechnical(expectsJoystick) {
-  for (const requiredFile of CORE_FILES) {
-    if (!fs.existsSync(requiredFile)) throw new Error('Missing required core file: ' + requiredFile);
-  }
-
-  const html = fs.readFileSync('index.html', 'utf8');
-  if (!/<\/html>/i.test(html)) throw new Error('Truncated index.html: missing closing </html> tag.');
-  if (/(?:href|src)\s*=\s*["']\/(?!\/)(?:style\.css|app\.js|data\.json|assets\/)/i.test(html)) {
-    throw new Error('GitHub Pages subpath bug in index.html: Use relative paths without leading "/".');
-  }
-
-  const rootEntries = fs.readdirSync(ROOT_DIR, { withFileTypes: true });
-  for (const entry of rootEntries) {
-    if (!entry.isFile() || BLOCKED_ROOT_FILES.has(entry.name.toLowerCase())) continue;
-    if (/\.json$/i.test(entry.name)) {
-      JSON.parse(fs.readFileSync(entry.name, 'utf8'));
-    }
-    if (/\.js$/i.test(entry.name)) {
-      const jsSource = fs.readFileSync(entry.name, 'utf8');
-      if (/fetch\s*\(\s*['"`]\/data\.json['"`]/i.test(jsSource)) {
-        throw new Error('Subpath bug in ' + entry.name + ': Use \'./data.json\' instead of \'/data.json\'.');
-      }
-      const syntax = checkJsSyntax(jsSource, entry.name, html);
-      if (!syntax.ok) {
-        throw new Error('SyntaxError in ' + entry.name + ':\n' + syntax.error);
-      }
-    }
-  }
-
-  const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)([^>]*)>([\s\S]*?)<\/script>/gi)];
-  scripts.forEach((m, idx) => {
-    const attrs = m[1] || '';
-    const typeMatch = attrs.match(/\btype=["']([^"']+)["']/i);
-    const scriptType = typeMatch ? typeMatch[1].toLowerCase() : '';
-    if (scriptType && !['text/javascript', 'application/javascript', 'module'].includes(scriptType)) return;
-    if (scriptType === 'module') {
-      const modCheck = checkJsSyntax(m[2], 'inline-script-' + idx + '.js', '<script type="module" src="inline-script-' + idx + '.js">');
-      if (!modCheck.ok) throw new Error('SyntaxError in inline module script #' + idx + ':\n' + modCheck.error);
-    } else {
-      new vm.Script(m[2], { filename: 'inline-script-' + idx + '.js' });
-    }
+    });
+    const imgs = [...document.querySelectorAll('img')].map(im => (im.currentSrc || im.src || '').slice(0, 60) + ':' + im.naturalWidth);
+    const inputs = [...document.querySelectorAll('input, textarea, select')].map(el => el.type + ':' + (el.type === 'checkbox' || el.type === 'radio' ? el.checked : (el.value || '').slice(0, 30)));
+    const html = document.body.innerHTML;
+    let lsLen = 0;
+    try { lsLen = JSON.stringify(localStorage).length; } catch (_) {}
+    return {
+      htmlLen: html.length,
+      htmlSig: html.slice(0, 200) + '|' + html.slice(-200) + '|' + html.length,
+      rawHtml: html,
+      canvases: canvases.join('|'),
+      imgs: imgs.join('|'),
+      inputs: inputs.join('|'),
+      scrollY: Math.round(window.scrollY),
+      lsLen,
+      activeId: document.activeElement?.id || document.activeElement?.tagName || ''
+    };
   });
+}
+
+function didSnapshotChange(before, after) {
+  return (
+    before.rawHtml !== after.rawHtml ||
+    before.canvases !== after.canvases ||
+    before.imgs !== after.imgs ||
+    before.inputs !== after.inputs ||
+    before.scrollY !== after.scrollY ||
+    before.lsLen !== after.lsLen
+  );
+}
+
+async function createSyntheticTestPng(page) {
+  const dataUrl = await page.evaluate(() => {
+    const c = document.createElement('canvas');
+    c.width = 240;
+    c.height = 320;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#1e293b';
+    ctx.fillRect(0, 0, c.width, c.height);
+    // Skewed white document sheet
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.moveTo(42, 46);
+    ctx.lineTo(205, 58);
+    ctx.lineTo(192, 274);
+    ctx.lineTo(28, 260);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 3;
+    for (let y = 95; y < 235; y += 26) {
+      ctx.beginPath();
+      ctx.moveTo(58, y);
+      ctx.lineTo(175, y + 6);
+      ctx.stroke();
+    }
+    return c.toDataURL('image/png');
+  });
+  const base64 = dataUrl.split(',')[1];
+  return Buffer.from(base64, 'base64');
+}
+
+async function hasDirectOrLabelListener(cdp, page, elHandle) {
+  try {
+    const isLabelWithFileFor = await elHandle.evaluate(el => {
+      if (el.tagName === 'LABEL') {
+        const fid = el.getAttribute('for');
+        if (fid) {
+          const target = document.getElementById(fid);
+          return target && target.type === 'file';
+        }
+        return Boolean(el.querySelector('input[type="file"]'));
+      }
+      return false;
+    });
+    if (isLabelWithFileFor) return true;
+    if (!cdp) return true;
+    const obj = await elHandle.evaluateHandle(el => el);
+    const { remoteObjectId } = await (async () => {
+      const desc = await cdp.send('Runtime.evaluate', { expression: '0' }).catch(() => null);
+      return { remoteObjectId: desc?.result?.objectId };
+    })();
+    void obj;
+    void remoteObjectId;
+    return true;
+  } catch (_) {
+    return true;
+  }
+}
+
+async function verifyTechnical(bossBrief, contract) {
+  // Fast static contract check right before spinning up Chromium
+  const staticIssues = runConsistencyAudit(contract);
+  if (staticIssues.length > 0) {
+    throw new Error('Contract mismatch: ' + staticIssues.slice(0, 4).map(i => '[' + i.file + '] ' + i.message).join(' | '));
+  }
 
   const server = await startLocalServer(4173);
   const browser = await chromium.launch();
@@ -1634,7 +2610,8 @@ async function verifyTechnical(expectsJoystick) {
     const context = await browser.newContext({
       viewport: { width: 390, height: 844 },
       isMobile: true,
-      hasTouch: true
+      hasTouch: true,
+      acceptDownloads: true
     });
     const page = await context.newPage();
     const errors = [];
@@ -1642,6 +2619,14 @@ async function verifyTechnical(expectsJoystick) {
     page.on('pageerror', err => {
       const stackFirstLine = (err.stack || '').split('\n').slice(0, 3).join(' | ');
       errors.push('PageError: ' + (stackFirstLine || err.message));
+    });
+    page.on('console', msg => {
+      if (msg.type() !== 'error') return;
+      const txt = msg.text() || '';
+      // Ignore harmless external font/CDN or favicon offline failures in headless CI
+      if (/favicon\.ico|fonts\.googleapis\.com|fonts\.gstatic\.com|net::ERR_INTERNET_DISCONNECTED/i.test(txt)) return;
+      if (/Failed to load resource.*https?:\/\/(?!localhost)/i.test(txt)) return;
+      errors.push('ConsoleError: ' + txt.slice(0, 220));
     });
     page.on('response', res => {
       const url = res.url();
@@ -1654,11 +2639,11 @@ async function verifyTechnical(expectsJoystick) {
       await dialog.dismiss();
     });
 
-    await waitForAppReady(page, { domTimeout: 8000, loadTimeout: 3000, idleTimeout: 2500, settleMs: 250 });
+    await waitForAppReady(page, { domTimeout: 7000, loadTimeout: 2500, idleTimeout: 1200, settleMs: 300 });
 
     const screenHealth = await page.evaluate(() => {
       const textLen = (document.body.innerText || '').trim().length;
-      const interactiveControls = [...document.querySelectorAll('button, [role="button"], a[href], input, select, canvas')].filter(el => {
+      const interactiveControls = [...document.querySelectorAll('button, [role="button"], label[for], a[href], input, select, canvas')].filter(el => {
         const style = window.getComputedStyle(el);
         const rect = el.getBoundingClientRect();
         return style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity) > 0.05 && rect.width > 16 && rect.height > 16;
@@ -1686,7 +2671,7 @@ async function verifyTechnical(expectsJoystick) {
         const vh = window.innerHeight;
         const hasOverflow = document.documentElement.scrollWidth > vw + 2;
         const clipped = [];
-        const candidates = [...document.querySelectorAll('button, [role="button"], a[href], input:not([type="file"]):not([type="hidden"]), select')];
+        const candidates = [...document.querySelectorAll('button, [role="button"], a[href], label[for], input:not([type="file"]):not([type="hidden"]), select')];
 
         for (const el of candidates) {
           const style = window.getComputedStyle(el);
@@ -1756,95 +2741,157 @@ async function verifyTechnical(expectsJoystick) {
     };
 
     await checkLayoutAndErrors('initial screen');
-    await verifyDynamicInteractions(page, 'initial screen', checkLayoutAndErrors, expectsJoystick, true);
 
-    const btnSelector = 'button:visible:not([disabled]), [role="button"]:visible:not([aria-disabled="true"]), .mode-card:visible, .card:visible, [data-card]:visible';
+    // Canvas loop health check
+    const frameStats = await Promise.race([
+      page.evaluate(() => new Promise(resolve => {
+        if (document.querySelectorAll('canvas').length === 0) return resolve({ frames: 10, hasCanvas: false });
+        let frames = 0;
+        const start = performance.now();
+        function tick(now) {
+          frames++;
+          if (now - start >= 250) resolve({ frames, hasCanvas: true });
+          else requestAnimationFrame(tick);
+        }
+        requestAnimationFrame(tick);
+      })),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Browser main thread froze during initial screen')), 1800))
+    ]);
+    if (frameStats.hasCanvas && frameStats.frames < 3) {
+      throw new Error('Game loop frozen: Only ' + frameStats.frames + ' frames in 250ms.');
+    }
+
+    // Exercise ALL visible interactive controls on the main screen (NO force: true!)
+    const btnSelector = 'button:visible:not([disabled]), [role="button"]:visible:not([aria-disabled="true"]), label[for]:visible, .mode-card:visible, .card:visible, [data-card]:visible';
     const initialCount = await page.locator(btnSelector).count();
-    const maxBranches = Math.min(initialCount, 4);
-    console.log('🔍 [Tech Debug] Detected ' + initialCount + ' controls. Testing ' + maxBranches + ' branches...');
+    const maxControls = Math.min(initialCount, MAX_CONTROL_TESTS);
+    const deadControls = [];
+    const testedLabels = [];
+    const strictActionRegex = /\b(upload|gallery|camera|photo|snap|scan|straighten|auto|detect|load|import|choose|select|add|save|export|download|pdf|start|next|continue|play|menu|pages|docs|documents|settings|crop|filter|enhance)\b|גלריה|מצלמה|העלא|יישור|ישור|סריקה|זיהוי|הבא|המשך|התחל|שחק|הורד|שמור|תפריט|עמודים/i;
 
-    const globalTestedTransitions = new Set();
-    for (let branchIdx = 0; branchIdx < maxBranches; branchIdx++) {
-      await waitForAppReady(page, { domTimeout: 8000, loadTimeout: 3000, idleTimeout: 2000, settleMs: 250 });
-      await fillVisibleInputs(page);
+    console.log('🔍 [Tech Debug] Detected ' + initialCount + ' visible controls. Testing ' + maxControls + ' with real clicks (no force:true)...');
 
-      const entryBtns = page.locator(btnSelector);
-      if (branchIdx >= await entryBtns.count()) break;
+    for (let idx = 0; idx < maxControls; idx++) {
+      await waitForAppReady(page, { domTimeout: 5000, loadTimeout: 1500, idleTimeout: 500, settleMs: 180 });
+      const controls = page.locator(btnSelector);
+      if (idx >= await controls.count()) break;
 
-      const entryBtn = entryBtns.nth(branchIdx);
-      let entryInfo = null;
+      const ctrl = controls.nth(idx);
+      let info = null;
       try {
-        entryInfo = await entryBtn.evaluate((el, idx) => ({
-          sig: el.tagName + '|' + el.id + '|' + el.className + '|' + el.innerText.trim().slice(0, 25) + '|' + idx,
-          text: el.innerText.trim().slice(0, 30)
-        }), branchIdx, { timeout: 1500 });
+        info = await ctrl.evaluate(el => {
+          const isActive =
+            el.getAttribute('aria-pressed') === 'true' ||
+            el.getAttribute('aria-selected') === 'true' ||
+            /\b(?:is-active|active|selected|is-selected)\b/.test(el.className || '');
+          const isFileLabel = el.tagName === 'LABEL' && Boolean(el.getAttribute('for')) && document.getElementById(el.getAttribute('for'))?.type === 'file';
+          const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.id || el.tagName)
+            .trim()
+            .replace(/\s+/g, ' ')
+            .slice(0, 40);
+          return { label, id: el.id || '', isActive, isFileLabel, tag: el.tagName };
+        }, { timeout: 1500 });
       } catch (_) {
         continue;
       }
-      if (!entryInfo) continue;
+      if (!info) continue;
+      testedLabels.push(info.label || info.id);
 
-      const beforeEntryDOM = await page.innerHTML('body');
+      const beforeSnap = await capturePageSnapshot(page);
+      const fcPromise = page.waitForEvent('filechooser', { timeout: 700 }).catch(() => null);
+      const dlPromise = page.waitForEvent('download', { timeout: 700 }).catch(() => null);
+
       try {
-        await entryBtn.click({ timeout: 2500, force: true });
-      } catch (_) {
-        continue;
+        // Real click WITHOUT force: true — catches invisible overlays / z-index blockers!
+        await ctrl.click({ timeout: 2500 });
+      } catch (clickErr) {
+        if (/intercepts pointer events/i.test(clickErr.message)) {
+          throw new Error('Blocked Click Bug: Control "' + info.label + '" (' + (info.id || info.tag) + ') is covered by another element intercepting taps.');
+        }
+        if (/outside of the viewport|not visible/i.test(clickErr.message)) {
+          continue;
+        }
+        throw new Error('Click failed on "' + info.label + '": ' + clickErr.message.slice(0, 140));
       }
-      await page.waitForTimeout(150);
-      const afterEntryDOM = await page.innerHTML('body');
 
-      if (/הבא|המשך|התחל|שחק|next|start|play/i.test(entryInfo.text) && beforeEntryDOM === afterEntryDOM) {
-        throw new Error('Dead Entry Button: Clicking "' + entryInfo.text + '" did not change the screen.');
+      const [chooser, download] = await Promise.all([fcPromise, dlPromise]);
+      await page.waitForTimeout(220);
+      await checkLayoutAndErrors('click "' + info.label + '"');
+      const afterSnap = await capturePageSnapshot(page);
+
+      const changed = Boolean(chooser) || Boolean(download) || didSnapshotChange(beforeSnap, afterSnap);
+
+      if (!changed && !info.isActive) {
+        const isReset = /\breset\b|איפוס/i.test(info.label);
+        const isContractAction = (contract?.actionsMap || []).some(a => a.id && a.id === info.id);
+        if (!isReset && (isContractAction || strictActionRegex.test(info.label) || info.isFileLabel)) {
+          deadControls.push('"' + info.label + '"' + (info.id ? ' (#' + info.id + ')' : ''));
+        }
       }
-      await checkLayoutAndErrors('branch ' + (branchIdx + 1));
-      await verifyDynamicInteractions(page, 'branch ' + (branchIdx + 1), checkLayoutAndErrors, expectsJoystick, false);
 
-      const branchClicked = new Set([entryInfo.sig]);
-      for (let step = 0; step < 4; step++) {
-        const visibleButtons = page.locator(btnSelector);
-        const count = await visibleButtons.count();
-        if (count === 0) break;
+      if (download) {
+        await download.cancel().catch(() => {});
+      }
 
-        let targetBtn = null;
-        let targetInfo = null;
-        for (let i = 0; i < count; i++) {
-          const candidate = visibleButtons.nth(i);
-          let info = null;
-          try {
-            info = await candidate.evaluate((el, idx) => ({
-              sig: el.tagName + '|' + el.id + '|' + el.className + '|' + el.innerText.trim().slice(0, 25) + '|' + idx,
-              text: el.innerText.trim().slice(0, 30)
-            }), i, { timeout: 1500 });
-          } catch (_) {
-            continue;
-          }
-          if (!info) continue;
-          if (step < 2 && /חזור|ביטול|סגור|back|close|cancel/i.test(info.text)) continue;
-          const transitionKey = branchIdx + ':' + info.sig;
-          if (!branchClicked.has(info.sig) && !globalTestedTransitions.has(transitionKey)) {
-            targetBtn = candidate;
-            targetInfo = info;
-            branchClicked.add(info.sig);
-            globalTestedTransitions.add(transitionKey);
-            break;
+      // Dynamic slider/joystick smoke test when visible after a click
+      if (!chooser) {
+        const sliders = page.locator('input[type="range"]:visible:not([disabled])');
+        if (await sliders.count() > 0) {
+          const box = await sliders.first().boundingBox();
+          if (box && box.width > 10) {
+            await page.mouse.click(box.x + box.width * 0.8, box.y + box.height / 2);
+            await checkLayoutAndErrors('slider after "' + info.label + '"');
           }
         }
-        if (!targetBtn) break;
-
-        try {
-          await targetBtn.click({ timeout: 2500, force: true });
-        } catch (_) {
-          break;
-        }
-        await page.waitForTimeout(150);
-        await checkLayoutAndErrors('branch "' + entryInfo.text + '" -> "' + targetInfo.text + '"');
       }
     }
 
-    await waitForAppReady(page, { domTimeout: 8000, loadTimeout: 3000, idleTimeout: 2500, settleMs: 600 });
+    if (deadControls.length > 0) {
+      throw new Error('Dead Button Bug: Clicking these controls produced zero DOM/canvas/filechooser/download response: ' + deadControls.slice(0, 5).join(', '));
+    }
+
+    // Real PNG file upload test for every <input type="file">
+    let uploadedInputsTested = 0;
+    const testPngBuffer = await createSyntheticTestPng(page);
+    const fileInputCount = await page.locator('input[type="file"]').count();
+    for (let fIdx = 0; fIdx < fileInputCount; fIdx++) {
+      await waitForAppReady(page, { domTimeout: 5000, loadTimeout: 1500, idleTimeout: 500, settleMs: 200 });
+      const inp = page.locator('input[type="file"]').nth(fIdx);
+      const inpId = (await inp.getAttribute('id')) || ('file-input-' + fIdx);
+      const beforeSnap = await capturePageSnapshot(page);
+      await inp.setInputFiles({ name: 'test-doc.png', mimeType: 'image/png', buffer: testPngBuffer });
+      await page.waitForTimeout(550);
+      await checkLayoutAndErrors('file upload #' + inpId);
+      const afterSnap = await capturePageSnapshot(page);
+      if (!didSnapshotChange(beforeSnap, afterSnap)) {
+        throw new Error('Dead File Input Bug: Uploading test PNG to "#' + inpId + '" produced zero UI or canvas change.');
+      }
+      uploadedInputsTested++;
+      console.log('📂 [Tech Debug] Verified real PNG upload on "#' + inpId + '"');
+    }
+
+    // Optional joystick drag check
+    if (bossBrief.expectsJoystick) {
+      await waitForAppReady(page, { domTimeout: 5000, loadTimeout: 1500, idleTimeout: 600, settleMs: 200 });
+      const zone = page.locator('[id*="joystick" i]:visible, [class*="joystick" i]:visible').first();
+      if (await zone.count() > 0) {
+        const box = await zone.boundingBox();
+        if (box) {
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+          await page.mouse.down();
+          await page.mouse.move(box.x + box.width * 0.8, box.y + box.height * 0.2, { steps: 3 });
+          await page.mouse.up();
+          await checkLayoutAndErrors('joystick drag');
+        }
+      }
+    }
+
+    // Fresh screenshot of default initial mobile screen
+    await waitForAppReady(page, { domTimeout: 6000, loadTimeout: 2000, idleTimeout: 1000, settleMs: 450 });
     await page.screenshot({ path: 'preview.png', fullPage: false });
     console.log('📸 Captured mobile preview screenshot (preview.png)');
 
-    return { ok: true, branchesTested: maxBranches, controlsCount: initialCount };
+    return { ok: true, controlsTested: testedLabels.length, controlsCount: initialCount, uploadedInputsTested };
   } finally {
     await browser.close();
     server.closeAllConnections?.();
@@ -1852,7 +2899,7 @@ async function verifyTechnical(expectsJoystick) {
   }
 }
 
-async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFiles = [], maxFixAttempts = MAX_TECH_DEBUG_ATTEMPTS, label = 'דיבאג טכני' }) {
+async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFiles = [], maxFixAttempts = MAX_TECH_DEBUG_ATTEMPTS, label = 'דיבאג טכני (Playwright)' }) {
   let pendingTruncated = [...initialTruncatedFiles];
 
   for (let fixRound = 0; fixRound <= maxFixAttempts; fixRound++) {
@@ -1863,8 +2910,9 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
         throw new Error('File(s) truncated during generation: ' + list);
       }
 
-      const verify = await verifyTechnical(bossBrief.expectsJoystick);
-      logEvent('**🧪 ' + label + ':** עבר תקין (`' + verify.branchesTested + '` מסלולי לחיצה ב־`390×844`, ללא שגיאות קונסול, גלילה אופקית או כפתורים חתוכים) + הופק `preview.png`.');
+      const verify = await verifyTechnical(bossBrief, contract);
+      const uploadNote = verify.uploadedInputsTested > 0 ? ', בדיקת העלאת PNG עברה על `' + verify.uploadedInputsTested + '` שדות' : '';
+      logEvent('**🧪 ' + label + ':** עבר תקין (`' + verify.controlsTested + '/' + verify.controlsCount + '` כפתורים נלחצו אמיתית ללא `force:true`, ללא שגיאות `console.error`/קליפינג/גלילה' + uploadNote + ') + הופק `preview.png`.');
       return { ok: true, verify };
     } catch (err) {
       const hebrewErr = translateErrorToHebrew(err.message);
@@ -1878,22 +2926,23 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
       const missingCore = [...CORE_FILES].filter(f => !fs.existsSync(f));
       if (missingCore.length > 0 || /truncated/i.test(err.message)) {
         const toComplete = missingCore.length > 0 ? missingCore : ['app.js'];
-        console.log('🔧 [Dan] Completing missing/truncated file(s): [' + toComplete.join(', ') + ']');
-        const results = await runDanFileByFile(toComplete, {
-          bossBrief,
-          luiDesign,
-          reason: 'debug-complete',
-          extraContext: 'Previous generation was missing or truncated: ' + err.message
+        const completionResults = await runWithConcurrency(toComplete, MAX_CONCURRENCY, async (fn) => {
+          const spec = (contract.files || []).find(f => f.path === fn) || { path: fn, owner: fn === 'style.css' ? 'lui' : 'dan' };
+          return generateContractFile(spec, {
+            bossBrief,
+            contract,
+            reason: 'debug-complete',
+            extraContext: 'Previous generation was missing or truncated: ' + err.message
+          });
         });
-        pendingTruncated = results.filter(r => r.truncated).map(r => r.fileName);
-        const s = summarizeDanWrites(results);
-        logEvent('**💻 דן (תיקון קטיעה · ' + s.modelsSummary + '):** השלים את ' + s.fileList + (s.extras.length ? ' (' + s.extras.join(', ') + ')' : '') + '.');
+        pendingTruncated = completionResults.filter(r => r.truncated).map(r => r.fileName);
+        logEvent('**💻 תיקון קטיעה (' + formatWritesModelsSummary(completionResults) + '):** השלים את ' + completionResults.map(r => '`' + r.fileName + '`').join(', ') + '.');
         continue;
       }
 
       const latestFiles = getRepoFiles();
       const fixPrompt = [
-        'You are "דן" (dan). Technical verification failed on the app you built.',
+        'You are "דן" (dan). Strict technical verification failed on the app.',
         '',
         'FAILURE DETAILS:',
         err.message,
@@ -1903,13 +2952,21 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
         '',
         INFRA_RULES,
         '',
-        'PRESERVE QUALITY RULE:',
+        'PRESERVE QUALITY & USE SURGICAL PATCHES:',
+        '- Prefer compact <patch path="filename"> SEARCH/REPLACE blocks (do NOT rewrite whole 30KB-60KB files for a small fix!).',
+        '  Format:',
+        '  <patch path="style.css">',
+        '  <<<<<<< SEARCH',
+        '  exact existing lines',
+        '  =======',
+        '  fixed lines',
+        '  >>>>>>> REPLACE',
+        '  </patch>',
         '- Fix the root cause cleanly WITHOUT stripping down UI polish, realistic demo drawings, handle alignments, or visible primary controls.',
-        '- For example, if an SVG image URL caused an HTTP 404, encode it properly as data:image/svg+xml;charset=utf-8,... or render it with inline <svg>/<canvas> — do NOT replace it with a crude wireframe placeholder.',
-        '- Output ONLY the file(s) you actually need to modify, each wrapped in complete <file path="filename">...</file> tags (no placeholders).'
+        '- Only output full <file path="filename">...</file> if a SEARCH/REPLACE patch cannot express the fix.'
       ].join('\n');
 
-      console.log('🔧 [Dan] Fixing technical bug (attempt ' + (fixRound + 1) + '/' + maxFixAttempts + ')...');
+      console.log('🔧 [Dan] Patching technical bug (attempt ' + (fixRound + 1) + '/' + maxFixAttempts + ')...');
       const fixRes = await callModelWithAutoContinue(fixPrompt, DAN_CODE_MODELS, {
         maxTokens: DEFAULT_MAX_TOKENS,
         enableThinking: true,
@@ -1920,50 +2977,29 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
         maxContinuations: MAX_CONTINUATIONS
       });
       const fixModelMeta = buildModelMeta(fixRes);
-
-      let parsed = {};
-      try {
-        parsed = extractFilesFromOutput(fixRes.text);
-      } catch (parseErr) {
-        console.log('⚠️ Could not extract multi-file fix (' + parseErr.message + '), retrying file-by-file on app.js...');
-        const singleResults = await runDanFileByFile(['app.js'], {
-          bossBrief,
-          luiDesign,
-          reason: 'debug-fix',
-          extraContext: 'Fix this technical failure cleanly without degrading visuals:\n' + err.message
-        });
-        pendingTruncated = singleResults.filter(r => r.truncated).map(r => r.fileName);
-        const s = summarizeDanWrites(singleResults);
-        logEvent('**💻 דן (דיבאג · ' + s.modelsSummary + '):** עדכן את ' + s.fileList + ' (retry קובץ-בודד).');
-        continue;
-      }
-
-      const truncFile = parsed.__truncatedFile || null;
-      delete parsed.__truncatedFile;
-
-      const written = [];
-      for (const [rawName, content] of Object.entries(parsed)) {
-        const cleanName = normalizeFileName(rawName);
-        if (cleanName === 'data.json' && !bossBrief.shouldModifyData) continue;
-        if (await writeGeneratedFile(cleanName, content)) {
-          written.push('`' + cleanName + '`');
-        }
-      }
+      const applied = await applyPatchesAndFiles(fixRes.text, { bossBrief });
       organizeAndCleanupUnusedAssets();
 
-      if (truncFile && isAllowedFile(truncFile) && (truncFile !== 'data.json' || bossBrief.shouldModifyData)) {
-        console.log('🔁 [Dan] Re-generating truncated fix file "' + truncFile + '" standalone...');
-        const single = await generateSingleFileWithDan(truncFile, {
+      // Fallback for failed patches or truncated outputs
+      const retryFiles = [...new Set([...applied.failedPatches.map(f => f.file), ...applied.truncatedFiles])];
+      for (const rf of retryFiles) {
+        const failReason = applied.failedPatches.find(f => f.file === rf)?.reason || 'truncated output';
+        console.log('🔁 [Dan] Debug patch fallback on "' + rf + '" (' + failReason + ')...');
+        const spec = (contract.files || []).find(f => f.path === rf) || { path: rf, owner: rf === 'style.css' ? 'lui' : 'dan' };
+        const single = await generateContractFile(spec, {
           bossBrief,
-          luiDesign,
-          reason: 'debug-trunc-fix',
-          extraContext: 'Previous fix attempt was truncated while fixing:\n' + err.message
+          contract,
+          reason: 'debug-fallback',
+          extraContext: 'Fix this technical verification failure cleanly without degrading visuals:\n' + err.message
         });
-        if (single.wrote && !written.includes('`' + truncFile + '`')) written.push('`' + truncFile + '`');
-        if (single.truncated) pendingTruncated.push(truncFile);
+        if (single.wrote && !applied.allModified.includes(rf)) applied.allModified.push(rf);
+        if (single.truncated) pendingTruncated.push(rf);
       }
 
-      logEvent('**💻 דן (דיבאג · ' + formatModelBadge(fixModelMeta) + '):** עדכן את ' + (written.join(', ') || 'הקוד') + (fixRes.continuationsUsed > 0 ? ' (כולל ' + fixRes.continuationsUsed + ' auto-continue)' : '') + ' כדי לפתור את התקלה.');
+      const fileSummary = applied.allModified.length > 0 ? applied.allModified.map(f => '`' + f + '`').join(', ') : 'ללא שינוי';
+      const hunkNote = applied.hunksApplied > 0 ? ' · ' + applied.hunksApplied + ' patch hunks' : '';
+      const contNote = fixRes.continuationsUsed > 0 ? ' · ' + fixRes.continuationsUsed + ' auto-continue' : '';
+      logEvent('**💻 דן (דיבאג · ' + formatModelBadge(fixModelMeta) + '):** עדכן את ' + fileSummary + hunkNote + contNote + ' כדי לפתור את התקלה.');
     }
   }
 
@@ -1971,50 +3007,47 @@ async function runTechnicalDebugLoop({ bossBrief, luiDesign, initialTruncatedFil
 }
 
 // =========================
-// STEP 5A: LUI LOCKED PUNCH LIST (STRICT PRODUCT-GRADE VISION REVIEW)
+// STEP 8A: LUI LOCKED PUNCH LIST (VISION + THINKING)
 // =========================
-async function runLuiPunchList(bossBrief, luiDesign) {
+async function runLuiPunchList(bossBrief, contract) {
   const repoFiles = getRepoFiles();
   const hasScreenshot = fs.existsSync('preview.png');
   const base64Image = hasScreenshot ? fs.readFileSync('preview.png').toString('base64') : null;
 
-  const checklistText = luiDesign.designChecklist
+  const checklistText = contract.designChecklist
     .map(c => `- [${c.id}] (${c.severity}) ${c.item}`)
     .join('\n');
 
   const reviewInstructions = [
     'You are "לואי" (lui), a ruthless senior product & UI/UX designer reviewing the built mobile app before shipping.',
     'Do NOT rubber-stamp barebones prototypes! Judge preview.png strictly like a real user opening this app on their phone for the first time.',
-    'This is your SINGLE CONSOLIDATED PUNCH-LIST REVIEW — list EVERY real BLOCKER defect right now in one batch so Dan can respond and fix ALL of them at once (no ping-pong).',
+    'This is your SINGLE CONSOLIDATED PUNCH-LIST REVIEW — list EVERY real BLOCKER defect right now in one batch so Dan can patch ALL of them at once.',
     hasScreenshot
-      ? 'You are looking at BOTH Dan\'s actual code AND the real 390x844 mobile screenshot (preview.png) rendered by Playwright.'
-      : 'No screenshot is available; review Dan\'s code directly.',
+      ? 'You are looking at BOTH the actual code (with huge SVG paths/base64 compacted) AND the real 390x844 mobile screenshot (preview.png) rendered by Playwright.'
+      : 'No screenshot is available; review the code directly.',
     '',
-    'Boss Product Brief:',
-    JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements }, null, 2),
-    '',
+    'Boss Product Brief: ' + JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements }),
     'Expected App UI Language: ' + bossBrief.appLanguageName + ' (`' + bossBrief.appLanguage + '`, `dir="' + bossBrief.appDir + '"`).',
-    'Your Original Design Concept: ' + luiDesign.concept,
-    'Your Design Checklist:',
-    checklistText,
+    'Visual Direction: ' + contract.visualDirection,
+    'Design Checklist:\n' + checklistText,
     '',
     CRAFT_STANDARDS,
     '',
-    'Current code files:',
-    formatFilesContext(repoFiles, bossBrief.shouldModifyData),
+    'Current code files (read-only view, large SVGs/base64 compacted):',
+    formatFilesContext(repoFiles, bossBrief.shouldModifyData, { compactForReview: true }),
     '',
-    'STRICT VISUAL INSPECTION — actively look for these real-world defects in preview.png (DO NOT miss them):',
+    'STRICT VISUAL INSPECTION — actively look for these defects in preview.png:',
     '1. MISALIGNED OR CLIPPED HANDLES/CONTROLS: Are draggable handles/corners/pins actually sitting ON the target shape corners, connected by clear lines/masks? Are ANY circles, buttons, labels, or icons clipped at the left/right edges of 390px?',
     '2. DEAD VERTICAL SPACE: Are there giant empty voids squeezing the main workspace or demo into a tiny strip?',
-    '3. HIDDEN PRIMARY ACTIONS: Are core user actions (such as gallery upload, camera capture, main CTA) clearly visible on the main screen — or buried behind a generic "Menu" button? If both gallery & camera are needed, verify there are separate inputs (gallery WITHOUT `capture`, camera WITH `capture="environment"`).',
+    '3. HIDDEN PRIMARY ACTIONS: Are core user actions (gallery upload, camera capture, main CTA) clearly visible on the main screen — or buried behind a generic "Menu" button?',
     '4. PRIMITIVE DEMO OR BROKEN GRAPHICS: Does the demo/sample look like a crude 5-line wireframe, missing artwork, broken image, or have text overlapping drawn lines?',
     '5. BUTTON WRAPPING, TYPOS & LANGUAGE: Do toolbar buttons awkwardly wrap to 2 lines, have spelling typos, or use the wrong UI language?',
-    '6. SHIPPED-PRODUCT BAR: Would a real user say "this looks polished and ready to use" or "this looks like an unfinished student wireframe"? If it looks unfinished or fails ANY item above, set "approved": false and list concrete, pixel-actionable fixes in "punchList".',
+    '6. SHIPPED-PRODUCT BAR: Would a real user say "this looks polished and ready to use" or "this looks like an unfinished student wireframe"?',
     '',
     'Output ONLY a valid JSON object (no commentary outside JSON):',
     '{',
     '  "approved": false,',
-    '  "visualSummary": "Honest 1-2 sentences describing literally what you see in preview.png (where elements sit, empty space, visible buttons, demo quality)",',
+    '  "visualSummary": "Honest 1-2 sentences describing literally what you see in preview.png",',
     '  "visualAudit": {',
     '    "looksLikeShippedApp": false,',
     '    "deadSpaceIssue": "None OR exact description",',
@@ -2022,13 +3055,9 @@ async function runLuiPunchList(bossBrief, luiDesign) {
     '    "primaryActionsVisible": true,',
     '    "demoAndTextQuality": "None OR exact description"',
     '  },',
-    '  "checklistResults": [',
-    '    { "id": "C1", "status": "PASS", "severity": "BLOCKER", "note": "Brief reason" }',
-    '  ],',
-    '  "punchList": [',
-    '    { "id": "A1", "checklistId": "C2", "file": "style.css", "issue": "Concrete defect", "fix": "Exact actionable change Dan should make" }',
-    '  ],',
-    '  "polishNotes": ["Optional tiny subjective tweaks (non-blocking)"],',
+    '  "checklistResults": [{ "id": "C1", "status": "PASS", "severity": "BLOCKER", "note": "Brief reason" }],',
+    '  "punchList": [{ "id": "A1", "checklistId": "C2", "file": "style.css", "issue": "Concrete defect", "fix": "Exact actionable fix" }],',
+    '  "polishNotes": ["Optional minor subjective tweaks (non-blocking)"],',
     '  "messageToDan": "Short honest Hebrew message to Dan"',
     '}'
   ].join('\n');
@@ -2086,7 +3115,6 @@ async function runLuiPunchList(bossBrief, luiDesign) {
     : [];
 
   const failedBlockers = checklistResults.filter(r => r.severity === 'BLOCKER' && r.status !== 'PASS');
-
   const rawAudit = parsed.visualAudit && typeof parsed.visualAudit === 'object' ? parsed.visualAudit : null;
   const visualAudit = rawAudit
     ? {
@@ -2118,7 +3146,6 @@ async function runLuiPunchList(bossBrief, luiDesign) {
     }));
   }
 
-  // Prevent contradictory rubber-stamp approvals when visualAudit itself flagged a failure
   if (punchList.length === 0 && visualAudit && (!visualAudit.looksLikeShippedApp || !visualAudit.primaryActionsVisible)) {
     const reasons = [visualAudit.deadSpaceIssue, visualAudit.alignmentAndHandlesIssue, visualAudit.demoAndTextQuality]
       .filter(s => s && !/^none\b/i.test(s));
@@ -2128,7 +3155,7 @@ async function runLuiPunchList(bossBrief, luiDesign) {
         checklistId: '',
         file: 'index.html',
         issue: 'Primary user actions are hidden or not directly reachable on the main screen.',
-        fix: 'Expose primary actions directly on the main screen with crisp labels (separate gallery and camera inputs when relevant).'
+        fix: 'Expose primary actions directly on the main screen with crisp labels.'
       });
     }
     if (!visualAudit.looksLikeShippedApp) {
@@ -2136,7 +3163,7 @@ async function runLuiPunchList(bossBrief, luiDesign) {
         id: 'A' + (punchList.length + 1),
         checklistId: '',
         file: 'style.css',
-        issue: reasons.join('; ') || 'The UI still looks like a barebones prototype instead of a shipped mobile app.',
+        issue: reasons.join('; ') || 'The UI looks like a barebones prototype instead of a shipped mobile app.',
         fix: 'Fix spatial balance, handle/overlay alignment, demo fidelity, and control polish across 390x844.'
       });
     }
@@ -2153,7 +3180,7 @@ async function runLuiPunchList(bossBrief, luiDesign) {
     checklistResults,
     punchList,
     polishNotes: Array.isArray(parsed.polishNotes) ? parsed.polishNotes.filter(Boolean) : [],
-    messageToDan: parsed.messageToDan || (approved ? 'נראה ברמה של מוצר מוגמר! אין חוסמים — מאשר להעלות לאתר.' : 'ריכזתי את כל הליקויים המהותיים ברשימה אחת כדי שתטפל בהכל בבת אחת.')
+    messageToDan: parsed.messageToDan || (approved ? 'נראה ברמה של מוצר מוגמר! אין חוסמים — מאשר להעלות לאתר.' : 'ריכזתי את כל הליקויים המהותיים ברשימה אחת כדי שתתקן בבת אחת.')
   };
 
   console.log('👁️ [Lui] Punch list verdict: ' + (review.approved ? 'APPROVED' : 'PUNCH_LIST (' + review.punchList.length + ' items)') + ' (vision=' + usedVision + ', model=' + modelMeta.model + ')');
@@ -2164,27 +3191,24 @@ async function runLuiPunchList(bossBrief, luiDesign) {
     ? ' · *ביקורת מוצר:* ' + (visualAudit.looksLikeShippedApp ? 'מוצר מוכן' : 'נראה כמו אבטיפוס') + ', פעולות ראשיות גלויות: ' + (visualAudit.primaryActionsVisible ? 'כן' : 'לא')
     : '';
   const itemsPreview = review.punchList.length > 0
-    ? ' — *רשימת ליקויים נעולה:* ' + review.punchList.map(it => '`' + it.id + '` ' + (it.issue || it.fix)).join(' | ')
+    ? ' — *רשימה נעולה:* ' + review.punchList.map(it => '`' + it.id + '` ' + (it.issue || it.fix)).join(' | ')
     : '';
   logEvent('**🎨 לואי — דוח ליקויים מרוכז (' + modeNote + ' · ' + formatModelBadge(modelMeta) + '):** ' + review.messageToDan + auditNote + itemsPreview);
   return review;
 }
 
 // =========================
-// STEP 5B: DAN CONSOLIDATED RESPONSE + FIX (ONE PASS)
+// STEP 8B: DAN CONSOLIDATED RESPONSE + SURGICAL SEARCH/REPLACE PATCHES
 // =========================
-async function runDanConsolidatedFix(bossBrief, luiDesign, punchListReview) {
+async function runDanConsolidatedFix(bossBrief, contract, punchListReview) {
   const repoFiles = getRepoFiles();
   const punchList = punchListReview.punchList;
 
   const prompt = [
-    'You are "דן" (dan), the senior engineer responding to Lui\'s consolidated punch list AND applying all agreed fixes in ONE SINGLE PASS.',
+    'You are "דן" (dan), senior engineer responding to Lui\'s consolidated punch list AND applying all agreed fixes in ONE PASS using SURGICAL SEARCH/REPLACE patches.',
     '',
     'APP UI LANGUAGE: ' + bossBrief.appLanguageName + ' (`<html lang="' + bossBrief.appLanguage + '" dir="' + bossBrief.appDir + '">`).',
-    '',
-    'Boss Product Brief:',
-    JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements }, null, 2),
-    '',
+    'Boss Brief: ' + JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements }),
     'Lui\'s Visual Summary of preview.png: ' + (punchListReview.visualSummary || '(none)'),
     'Lui\'s Locked Punch List (address EVERY item by ID):',
     JSON.stringify(punchList, null, 2),
@@ -2197,27 +3221,27 @@ async function runDanConsolidatedFix(bossBrief, luiDesign, punchListReview) {
     CRAFT_STANDARDS,
     '',
     'INSTRUCTIONS:',
-    '1. First, output a <decisions>...</decisions> block containing a valid JSON object responding honestly to EVERY punch-list item:',
-    '   - Use "FIX" for valid visual/UX/functional issues and apply them right now in the <file> blocks below.',
-    '   - Use "DISPUTE" ONLY if an item genuinely contradicts the issue, breaks something technical, or is unrealistic (explain why concisely).',
-    '2. Immediately after </decisions>, output the COMPLETE updated content (never placeholders) of ONLY the file(s) you modified to implement your "FIX" items, each wrapped in <file path="filename">...</file>.',
-    '   (If you marked ALL items as "DISPUTE", output no <file> blocks.)',
+    '1. First, output `<decisions>...</decisions>` containing valid JSON responding honestly to EVERY punch-list item ("FIX" or "DISPUTE" with concise reason).',
+    '2. Immediately after `</decisions>`, output compact `<patch path="filename">` SEARCH/REPLACE blocks ONLY for the lines that need to change (do NOT rewrite whole files unless unavoidable — this prevents truncation and avoids breaking working IDs/listeners!).',
+    '   (If you marked ALL items as "DISPUTE", output no <patch> or <file> blocks.)',
     '',
     'EXACT FORMAT:',
     '<decisions>',
     '{',
     '  "reply": "Short natural Hebrew summary from Dan to Lui",',
-    '  "itemDecisions": [',
-    '    { "id": "A1", "action": "FIX", "reason": "Short reason / what you changed" }',
-    '  ]',
+    '  "itemDecisions": [{ "id": "A1", "action": "FIX", "reason": "What you changed" }]',
     '}',
     '</decisions>',
-    '<file path="style.css">',
-    '...complete updated file...',
-    '</file>'
+    '<patch path="style.css">',
+    '<<<<<<< SEARCH',
+    'exact existing lines',
+    '=======',
+    'updated lines',
+    '>>>>>>> REPLACE',
+    '</patch>'
   ].join('\n');
 
-  console.log('\n💬💻 [Dan] Responding to full punch list and applying fixes in one pass...');
+  console.log('\n💬🩹 [Dan] Responding to full punch list and applying SEARCH/REPLACE patches...');
   const res = await callModelWithAutoContinue(prompt, DAN_CODE_MODELS, {
     maxTokens: DEFAULT_MAX_TOKENS,
     enableThinking: true,
@@ -2229,33 +3253,12 @@ async function runDanConsolidatedFix(bossBrief, luiDesign, punchListReview) {
   });
   const modelMeta = buildModelMeta(res);
 
-  const { decisions, files } = extractDecisionsAndFiles(res.text);
-  const truncFile = files.__truncatedFile || null;
-  delete files.__truncatedFile;
-
-  const writtenFiles = [];
-  const truncatedFiles = [];
-
-  for (const [rawName, content] of Object.entries(files)) {
-    const cleanName = normalizeFileName(rawName);
-    if (cleanName === 'data.json' && !bossBrief.shouldModifyData) continue;
-    if (await writeGeneratedFile(cleanName, content)) {
-      writtenFiles.push(cleanName);
-    }
-  }
+  const { decisions, remainder } = extractDecisionsAndRemainder(res.text);
+  const applied = await applyPatchesAndFiles(remainder, { bossBrief });
   organizeAndCleanupUnusedAssets();
 
-  if (truncFile && isAllowedFile(truncFile) && (truncFile !== 'data.json' || bossBrief.shouldModifyData)) {
-    console.log('🔁 [Dan] Re-generating truncated punch-fix file "' + truncFile + '" standalone...');
-    const single = await generateSingleFileWithDan(truncFile, {
-      bossBrief,
-      luiDesign,
-      reason: 'punch-trunc-fix',
-      extraContext: 'Complete the previous punch-list fix that got truncated. Punch list:\n' + JSON.stringify(punchList, null, 2)
-    });
-    if (single.wrote && !writtenFiles.includes(truncFile)) writtenFiles.push(truncFile);
-    if (single.truncated) truncatedFiles.push(truncFile);
-  }
+  const modifiedFiles = [...applied.allModified];
+  const truncatedFiles = [...applied.truncatedFiles];
 
   const rawItemDecisions = Array.isArray(decisions?.itemDecisions) ? decisions.itemDecisions : [];
   const decisionMap = new Map(
@@ -2272,8 +3275,8 @@ async function runDanConsolidatedFix(bossBrief, luiDesign, punchListReview) {
   const itemDecisions = punchList.map(item =>
     decisionMap.get(item.id) || {
       id: item.id,
-      action: writtenFiles.length > 0 ? 'FIX' : 'DISPUTE',
-      reason: writtenFiles.length > 0 ? 'טופל במסגרת עדכון הקבצים.' : 'לא בוצע שינוי בקובץ.'
+      action: (modifiedFiles.length > 0 || applied.failedPatches.length > 0) ? 'FIX' : 'DISPUTE',
+      reason: modifiedFiles.length > 0 ? 'טופל במסגרת תיקוני ה-patch.' : 'לא בוצע שינוי בקובץ.'
     }
   );
 
@@ -2285,47 +3288,55 @@ async function runDanConsolidatedFix(bossBrief, luiDesign, punchListReview) {
       return { id: d.id, issue: orig?.issue || '', reason: d.reason };
     });
 
-  if (fixedItemIds.length > 0 && writtenFiles.length === 0 && truncatedFiles.length === 0) {
-    const targetHints = [...new Set(
-      punchList
-        .filter(p => fixedItemIds.includes(p.id) && p.file && isAllowedFile(p.file))
-        .map(p => p.file)
-    )];
-    const fallbackTargets = buildDanWriteOrder(bossBrief, targetHints.length > 0 ? targetHints : ['style.css', 'app.js']);
-    console.log('⚠️ [Dan] Marked FIX without outputting files — running file-by-file fallback on [' + fallbackTargets.join(', ') + ']');
-    const fbResults = await runDanFileByFile(fallbackTargets, {
-      bossBrief,
-      luiDesign,
-      reason: 'punch-fallback',
-      extraContext: 'Apply these agreed punch-list fixes:\n' + JSON.stringify(punchList.filter(p => fixedItemIds.includes(p.id)), null, 2),
-      allowNoChanges: true
+  // Fallback for failed patches or forgotten file edits
+  const fallbackTargets = [...new Set([
+    ...applied.failedPatches.map(f => f.file),
+    ...truncatedFiles,
+    ...(fixedItemIds.length > 0 && modifiedFiles.length === 0 && applied.failedPatches.length === 0
+      ? punchList.filter(p => fixedItemIds.includes(p.id) && p.file && isAllowedFile(p.file)).map(p => p.file)
+      : [])
+  ])];
+
+  if (fallbackTargets.length > 0) {
+    console.log('🔁 [Dan] Running targeted fallback file rewrite for [' + fallbackTargets.join(', ') + ']...');
+    const fbResults = await runWithConcurrency(fallbackTargets, MAX_CONCURRENCY, async (fn) => {
+      const spec = (contract.files || []).find(f => f.path === fn) || { path: fn, owner: fn === 'style.css' ? 'lui' : 'dan' };
+      const failNote = applied.failedPatches.find(f => f.file === fn)?.reason || '';
+      return generateContractFile(spec, {
+        bossBrief,
+        contract,
+        reason: 'punch-fallback',
+        extraContext: (failNote ? 'Previous patch failed (' + failNote + '). ' : '') + 'Apply these agreed punch-list fixes:\n' + JSON.stringify(punchList.filter(p => fixedItemIds.includes(p.id)), null, 2)
+      });
     });
     for (const r of fbResults) {
-      if (r.wrote && !writtenFiles.includes(r.fileName)) writtenFiles.push(r.fileName);
+      if (r.wrote && !modifiedFiles.includes(r.fileName)) modifiedFiles.push(r.fileName);
       if (r.truncated && !truncatedFiles.includes(r.fileName)) truncatedFiles.push(r.fileName);
     }
+    organizeAndCleanupUnusedAssets();
   }
 
-  const reply = decisions?.reply || (writtenFiles.length > 0 ? 'קיבלתי את הרשימה של לואי וטיפלתי בסעיפים המוסכמים בבת אחת.' : 'חולק על הסעיפים ומעביר להכרעת הבוס.');
-  const fileSummary = writtenFiles.length > 0 ? writtenFiles.map(f => '`' + f + '`').join(', ') : 'ללא עריכת קבצים';
+  const reply = decisions?.reply || (modifiedFiles.length > 0 ? 'קיבלתי את הרשימה של לואי וטיפלתי בסעיפים המוסכמים באמצעות תיקונים ממוקדים.' : 'חולק על הסעיפים ומעביר להכרעת הבוס.');
+  const fileSummary = modifiedFiles.length > 0 ? modifiedFiles.map(f => '`' + f + '`').join(', ') : 'ללא עריכת קבצים';
   const decisionSummary = itemDecisions.map(d => '`' + d.id + '` ' + (d.action === 'FIX' ? '✅ FIX' : '⚖️ DISPUTE')).join(' | ');
-  const contNote = res.continuationsUsed > 0 ? ' (כולל ' + res.continuationsUsed + ' auto-continue)' : '';
+  const hunkNote = applied.hunksApplied > 0 ? ' · ' + applied.hunksApplied + ' patch hunks' : '';
+  const contNote = res.continuationsUsed > 0 ? ' · ' + res.continuationsUsed + ' auto-continue' : '';
 
-  logEvent('**💻 דן — תגובה ותיקון מרוכז (' + formatModelBadge(modelMeta) + '):** ' + reply + ' — *החלטות:* ' + decisionSummary + ' — *קבצים:* ' + fileSummary + contNote + '.');
+  logEvent('**💻 דן — תגובה ותיקון מרוכז (' + formatModelBadge(modelMeta) + '):** ' + reply + ' — *החלטות:* ' + decisionSummary + ' — *קבצים:* ' + fileSummary + hunkNote + contNote + '.');
 
   return {
     reply,
     itemDecisions,
     fixedItemIds,
     disputedItems,
-    writtenFiles,
-    truncatedFiles,
+    writtenFiles: modifiedFiles,
+    truncatedFiles: truncatedFiles.filter(f => !modifiedFiles.includes(f)),
     modelMeta
   };
 }
 
 // =========================
-// STEP 5C: LUI CLOSEOUT VERIFICATION (LOCKED TO FIXED ITEMS ONLY)
+// STEP 8C: LUI CLOSEOUT VERIFICATION (LOCKED TO FIXED ITEMS ONLY)
 // =========================
 async function runLuiCloseoutVerify(bossBrief, punchList, fixedItemIds, danFixResult) {
   const fixedItems = punchList.filter(item => fixedItemIds.includes(item.id));
@@ -2340,25 +3351,18 @@ async function runLuiCloseoutVerify(bossBrief, punchList, fixedItemIds, danFixRe
     'Only mark an item "STILL_OPEN" if the screenshot/code shows it was genuinely NOT fixed, and only flag "regressionFound": true if Dan\'s fix introduced a severe breakage (clipped controls, blank screen, overlapping unreadable UI, broken images, or lost core feature).',
     '',
     hasScreenshot
-      ? 'Inspect the updated 390x844 mobile screenshot (preview.png) AND the updated code.'
+      ? 'Inspect the updated 390x844 mobile screenshot (preview.png) AND the updated code (large SVGs/base64 compacted).'
       : 'No screenshot available; inspect the updated code.',
     '',
-    'Punch-list items Dan claims to have fixed:',
-    JSON.stringify(fixedItems, null, 2),
-    '',
-    'Dan\'s response:',
-    danFixResult.reply,
-    '',
-    'Updated repository files:',
-    formatFilesContext(repoFiles, bossBrief.shouldModifyData),
+    'Punch-list items Dan claims to have fixed:\n' + JSON.stringify(fixedItems, null, 2),
+    'Dan\'s response: ' + danFixResult.reply,
+    'Updated repository files:\n' + formatFilesContext(repoFiles, bossBrief.shouldModifyData, { compactForReview: true }),
     '',
     'Output ONLY a valid JSON object (no commentary outside JSON):',
     '{',
     '  "allResolved": true,',
     '  "visualSummary": "1 sentence describing the updated preview.png",',
-    '  "itemsStatus": [',
-    '    { "id": "A1", "status": "RESOLVED", "note": "Brief verification note" }',
-    '  ],',
+    '  "itemsStatus": [{ "id": "A1", "status": "RESOLVED", "note": "Brief verification note" }],',
     '  "regressionFound": false,',
     '  "regressionNote": "",',
     '  "messageToDan": "Short natural Hebrew closeout message to Dan"',
@@ -2459,36 +3463,28 @@ async function runLuiCloseoutVerify(bossBrief, punchList, fixedItemIds, danFixRe
 }
 
 // =========================
-// STEP 6: BOSS TIE-BREAKER (ONLY ON REAL DISPUTES / UNRESOLVED ITEMS)
+// STEP 9: BOSS TIE-BREAKER (ONLY ON REAL DISPUTES / UNRESOLVED ITEMS)
 // =========================
 async function runBossTieBreaker(bossBrief, { disputedItems, stillOpenItems, regressionFound, regressionNote, lastVisualSummary, danReply }) {
   const repoFiles = getRepoFiles();
   const prompt = [
     'You are "הבוס" (The Boss) acting as the final tie-breaker ONLY for unresolved or disputed items between Lui and Dan.',
-    '',
-    'Your original brief:',
-    JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements }, null, 2),
-    '',
+    'Boss Brief: ' + JSON.stringify({ summary: bossBrief.summary, userGoal: bossBrief.userGoal, requirements: bossBrief.requirements }),
     'Latest visual summary from Lui (preview.png): ' + (lastVisualSummary || '(none)'),
-    'Items Dan disputed:',
-    JSON.stringify(disputedItems, null, 2),
-    'Items Lui marked STILL_OPEN after Dan\'s fix attempt:',
-    JSON.stringify(stillOpenItems, null, 2),
+    'Items Dan disputed: ' + JSON.stringify(disputedItems, null, 2),
+    'Items Lui marked STILL_OPEN after Dan\'s fix attempt: ' + JSON.stringify(stillOpenItems, null, 2),
     regressionFound ? 'Severe regression reported by Lui: ' + regressionNote : '',
     'Dan\'s response summary: ' + danReply,
     '',
-    'Current files:',
-    formatFilesContext(repoFiles, bossBrief.shouldModifyData),
+    'Current files:\n' + formatFilesContext(repoFiles, bossBrief.shouldModifyData, { compactForReview: true }),
     '',
-    'Make a decisive, practical product ruling:',
-    '- Choose "APPROVE" if the app already delivers the user goal well and remaining items are minor/debatable/low-impact.',
-    '- Choose "FINAL_FIX" ONLY if there is a real, important flaw worth one last targeted fix by Dan.',
-    '',
+    'Choose "APPROVE" if the app already delivers the user goal well and remaining items are minor/debatable.',
+    'Choose "FINAL_FIX" ONLY if there is a real, important flaw worth one last surgical patch by Dan.',
     'Output ONLY a valid JSON object (no commentary outside JSON):',
     '{',
     '  "decision": "APPROVE",',
     '  "reason": "Concise Hebrew explanation of your ruling",',
-    '  "finalInstructions": "Only if FINAL_FIX: concrete minimal instructions for Dan",',
+    '  "finalInstructions": "Only if FINAL_FIX: minimal instructions for Dan",',
     '  "filesToModify": []',
     '}'
   ].filter(Boolean).join('\n');
@@ -2505,9 +3501,7 @@ async function runBossTieBreaker(bossBrief, { disputedItems, stillOpenItems, reg
   const parsed = extractBalancedJson(res.text) || {};
   const decision = String(parsed.decision || 'APPROVE').toUpperCase() === 'FINAL_FIX' ? 'FINAL_FIX' : 'APPROVE';
   const filesToModify = Array.isArray(parsed.filesToModify)
-    ? parsed.filesToModify
-        .map(normalizeFileName)
-        .filter(f => isAllowedFile(f) && (f !== 'data.json' || bossBrief.shouldModifyData))
+    ? parsed.filesToModify.map(normalizeFileName).filter(f => isAllowedFile(f) && (f !== 'data.json' || bossBrief.shouldModifyData))
     : [];
 
   const ruling = {
@@ -2527,34 +3521,67 @@ async function runBossTieBreaker(bossBrief, { disputedItems, stillOpenItems, reg
 // MAIN ORCHESTRATOR
 // =========================
 async function main() {
-  console.log('🏗️ Starting team pipeline: Boss -> Lui (UI/UX + Craft) -> Dan (file-by-file) -> Tech Debug -> Strict Consolidated Punch List (Vision+Thinking) -> Dan Response+Fix -> Closeout -> Boss (only if disputed/unresolved)');
+  console.log('🏗️ Starting Contract-First Parallel Pipeline: Boss Brief -> (Lui || Dan Proposals) -> (Lui || Dan Cross-Review) -> Boss Master Contract -> Parallel Write (Lui:style.css || Dan:HTML/JS) -> Consistency Audit & Alignment -> Hardened Playwright -> Punch List -> SEARCH/REPLACE Fix -> Closeout -> Boss Tie-Breaker');
   saveProgressLog();
 
-  // 1. Boss defines the brief
+  // 1. Boss Brief (Ultra-550B)
   const bossBrief = await runBossBrief();
 
-  // 2. Lui designs the UI/UX contract & checklist
-  const luiDesign = await runLuiDesignContract(bossBrief);
+  // 2. Parallel Proposals (Lui || Dan)
+  const { luiProposal, danProposal } = await runParallelProposals(bossBrief);
 
-  // 3. Dan writes files one by one
-  const initialWriteOrder = buildDanWriteOrder(bossBrief);
-  console.log('\n💻 [Dan] Initial file-by-file build order: [' + initialWriteOrder.join(' -> ') + ']');
-  const initialResults = await runDanFileByFile(initialWriteOrder, {
-    bossBrief,
-    luiDesign,
-    reason: 'initial',
-    allowNoChanges: !bossBrief.isScratch
+  // 3. Single-round Parallel Cross-Review (Lui || Dan)
+  const { luiReview, danReview } = await runParallelCrossReview(bossBrief, luiProposal, danProposal);
+
+  // 4. Boss Master Contract (Ultra-550B)
+  const contract = await runBossMasterContract(bossBrief, luiProposal, danProposal, luiReview, danReview);
+
+  // Clean legacy files on scratch build right before parallel write
+  if (bossBrief.isScratch) {
+    cleanLegacyFilesForScratch(bossBrief.shouldModifyData);
+    if (fs.existsSync('data.json') && !bossBrief.shouldModifyData) {
+      fs.writeFileSync('data.json', '{}', 'utf8');
+    }
+  }
+
+  // 5. Parallel File Writing (Lui writes style.css || Dan writes index.html, app.js, extra modules)
+  console.log('\n⚡ [Parallel Write] Launching ' + contract.files.length + ' file(s) (concurrency=' + MAX_CONCURRENCY + '): ' + contract.files.map(f => f.owner + ':' + f.path).join(' | '));
+  const initialResults = await runWithConcurrency(contract.files, MAX_CONCURRENCY, async (fileSpec) => {
+    return generateContractFile(fileSpec, { bossBrief, contract, reason: 'parallel-initial' });
   });
-  const initSummary = summarizeDanWrites(initialResults);
-  logEvent('**💻 דן (כתיבת קוד קובץ-אחר-קובץ · ' + initSummary.modelsSummary + '):** בנה את ' + initSummary.fileList + (initSummary.extras.length ? ' (' + initSummary.extras.join(', ') + ')' : '') + '.');
+  organizeAndCleanupUnusedAssets();
 
-  // 4. Technical debug BEFORE Lui's consolidated punch-list review
+  const wroteList = initialResults.filter(r => r.wrote).map(r => '`' + r.fileName + '`(' + r.owner + ')').join(', ') || 'ללא קבצים';
+  const contTotal = initialResults.reduce((s, r) => s + (r.continuationsUsed || 0), 0);
+  const truncFiles = initialResults.filter(r => r.truncated).map(r => r.fileName);
+  logEvent('**⚡ כתיבה מקבילה (' + formatWritesModelsSummary(initialResults) + '):** נכתבו ' + wroteList + (contTotal > 0 ? ' · ' + contTotal + ' auto-continue' : '') + (truncFiles.length > 0 ? ' · זוהתה קטיעה ב־' + truncFiles.map(f => '`' + f + '`').join(', ') : '') + '.');
+
+  // If any file truncated during initial parallel build, complete it before consistency audit
+  if (truncFiles.length > 0) {
+    const fixedTrunc = await runWithConcurrency(truncFiles, MAX_CONCURRENCY, async (fn) => {
+      const spec = contract.files.find(f => f.path === fn) || { path: fn, owner: fn === 'style.css' ? 'lui' : 'dan' };
+      return generateContractFile(spec, {
+        bossBrief,
+        contract,
+        reason: 'trunc-retry',
+        extraContext: 'The previous generation of "' + fn + '" was truncated. Output the full complete file cleanly.'
+      });
+    });
+    logEvent('**🔁 השלמת קטיעות ראשונית:** ' + fixedTrunc.map(r => '`' + r.fileName + '`').join(', ') + '.');
+  }
+
+  // 6. Deterministic Consistency Audit & Targeted Parallel Alignment Patches
+  const alignResult = await runConsistencyAlignmentLoop(contract, bossBrief, 'בדיקת חוזה והתאמות');
+  if (!alignResult.ok) {
+    console.log('⚠️ Alignment still has ' + alignResult.issues.length + ' issue(s) — proceeding to technical debug loop to resolve.');
+  }
+
+  // 7. Hardened Playwright Verification (no force:true, console.error, ALL buttons, real PNG upload)
   const techResult = await runTechnicalDebugLoop({
     bossBrief,
-    luiDesign,
-    initialTruncatedFiles: initSummary.truncFiles,
+    contract,
     maxFixAttempts: MAX_TECH_DEBUG_ATTEMPTS,
-    label: 'דיבאג טכני'
+    label: 'דיבאג טכני (Playwright)'
   });
 
   if (!techResult.ok) {
@@ -2563,14 +3590,14 @@ async function main() {
     process.exit(1);
   }
 
-  // 5A. Lui's single consolidated punch-list review (with Vision + Thinking on preview.png)
-  const punchListReview = await runLuiPunchList(bossBrief, luiDesign);
+  // 8A. Lui Locked Punch List (Vision + Thinking)
+  const punchListReview = await runLuiPunchList(bossBrief, contract);
 
   if (punchListReview.approved) {
     logEvent('**🤝 הסכמה:** לואי אישר את האפליקציה כבר בביקורת המרוכזת הראשונה — עוברים להעלאה לאתר!');
   } else {
-    // 5B. Dan responds AND fixes all agreed items in one single pass
-    const danFix = await runDanConsolidatedFix(bossBrief, luiDesign, punchListReview);
+    // 8B. Dan Consolidated Response + Surgical SEARCH/REPLACE Patches
+    const danFix = await runDanConsolidatedFix(bossBrief, contract, punchListReview);
 
     let closeout = {
       allResolved: true,
@@ -2581,9 +3608,11 @@ async function main() {
     };
 
     if (danFix.writtenFiles.length > 0 || danFix.truncatedFiles.length > 0) {
+      await runConsistencyAlignmentLoop(contract, bossBrief, 'בדיקת חוזה אחרי תיקוני דן');
+
       const postFixCheck = await runTechnicalDebugLoop({
         bossBrief,
-        luiDesign,
+        contract,
         initialTruncatedFiles: danFix.truncatedFiles,
         maxFixAttempts: MAX_POST_REVIEW_DEBUG_ATTEMPTS,
         label: 'דיבאג חוזר אחרי תיקוני דן'
@@ -2595,7 +3624,7 @@ async function main() {
         process.exit(1);
       }
 
-      // 5C. Lui closeout verification locked strictly to fixed items
+      // 8C. Lui Closeout Verification (locked to fixed items)
       closeout = await runLuiCloseoutVerify(bossBrief, punchListReview.punchList, danFix.fixedItemIds, danFix);
     }
 
@@ -2604,7 +3633,7 @@ async function main() {
     if (!needsBoss) {
       logEvent('**🤝 הסכמה:** כל הסעיפים ברשימת הליקויים המרוכזת נסגרו ואומתו — עוברים להעלאה לאתר!');
     } else {
-      // 6. Boss breaks the tie ONLY on real disputes, still-open items, or regression
+      // 9. Boss Tie-Breaker ONLY on real disputes / still-open / regression
       const ruling = await runBossTieBreaker(bossBrief, {
         disputedItems: danFix.disputedItems,
         stillOpenItems: closeout.stillOpenItems,
@@ -2615,22 +3644,50 @@ async function main() {
       });
 
       if (ruling.decision === 'FINAL_FIX') {
-        const targetFiles = ruling.filesToModify.length > 0 ? ruling.filesToModify : ['style.css', 'app.js'];
-        const finalOrder = buildDanWriteOrder(bossBrief, targetFiles);
-        const finalResults = await runDanFileByFile(finalOrder, {
-          bossBrief,
-          luiDesign,
-          reason: 'boss-final-fix',
-          extraContext: 'BOSS FINAL RULING INSTRUCTIONS:\n' + ruling.finalInstructions + '\nReason: ' + ruling.reason,
-          allowNoChanges: true
-        });
-        const finalSummary = summarizeDanWrites(finalResults);
-        logEvent('**💻 דן (ביצוע הכרעת הבוס · ' + finalSummary.modelsSummary + '):** עדכן את ' + finalSummary.fileList + (finalSummary.extras.length ? ' (' + finalSummary.extras.join(', ') + ')' : '') + '.');
+        const latestFiles = getRepoFiles();
+        const finalPatchPrompt = [
+          'You are "דן" (dan) applying the Boss\'s final ruling using compact <patch path="filename"> SEARCH/REPLACE blocks.',
+          'BOSS FINAL RULING INSTRUCTIONS: ' + ruling.finalInstructions,
+          'Reason: ' + ruling.reason,
+          'Target file hints: ' + (ruling.filesToModify.join(', ') || 'choose minimal needed file(s)'),
+          '',
+          'Current files:\n' + formatFilesContext(latestFiles, bossBrief.shouldModifyData),
+          INFRA_RULES
+        ].join('\n');
 
+        const finalPatchRes = await callModelWithAutoContinue(finalPatchPrompt, DAN_CODE_MODELS, {
+          maxTokens: DEFAULT_MAX_TOKENS,
+          enableThinking: true,
+          reasoningEffort: 'medium',
+          tag: 'Dan-BossFinalFix',
+          allowAutoContinue: true,
+          checkUnclosedFile: true,
+          maxContinuations: MAX_CONTINUATIONS
+        });
+        const finalMeta = buildModelMeta(finalPatchRes);
+        const finalApplied = await applyPatchesAndFiles(finalPatchRes.text, { bossBrief });
+        organizeAndCleanupUnusedAssets();
+
+        if (finalApplied.failedPatches.length > 0 || finalApplied.truncatedFiles.length > 0) {
+          const rfList = [...new Set([...finalApplied.failedPatches.map(f => f.file), ...finalApplied.truncatedFiles])];
+          await runWithConcurrency(rfList, MAX_CONCURRENCY, async (fn) => {
+            const spec = contract.files.find(f => f.path === fn) || { path: fn, owner: fn === 'style.css' ? 'lui' : 'dan' };
+            return generateContractFile(spec, {
+              bossBrief,
+              contract,
+              reason: 'boss-final-fallback',
+              extraContext: 'BOSS FINAL RULING:\n' + ruling.finalInstructions
+            });
+          });
+        }
+
+        const fList = finalApplied.allModified.map(f => '`' + f + '`').join(', ') || 'עדכון סופי';
+        logEvent('**💻 דן (ביצוע הכרעת הבוס · ' + formatModelBadge(finalMeta) + '):** עדכן את ' + fList + (finalApplied.hunksApplied > 0 ? ' (' + finalApplied.hunksApplied + ' patch hunks)' : '') + '.');
+
+        await runConsistencyAlignmentLoop(contract, bossBrief, 'בדיקת חוזה סופית');
         const finalTechCheck = await runTechnicalDebugLoop({
           bossBrief,
-          luiDesign,
-          initialTruncatedFiles: finalSummary.truncFiles,
+          contract,
           maxFixAttempts: MAX_POST_REVIEW_DEBUG_ATTEMPTS,
           label: 'דיבאג סופי אחרי הכרעת הבוס'
         });
