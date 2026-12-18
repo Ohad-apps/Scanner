@@ -953,6 +953,7 @@ function extractFilesFromOutput(rawText) {
 function extractPatchBlocks(rawText) {
   const cleaned = stripThinkTags(rawText);
   const patches = [];
+  const emptyPatchFiles = [];
   let truncatedPatchFile = null;
 
   const patchRegex = /<patch\s+path=["']([^"']+)["']\s*>([\s\S]*?)<\/patch>/gi;
@@ -961,13 +962,15 @@ function extractPatchBlocks(rawText) {
     const fp = normalizeFileName(match[1]);
     const bodyText = match[2];
     const hunks = [];
-    const hunkRegex = /<<<<<<<\s*SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n>>>>>>>\s*REPLACE/g;
+    const hunkRegex = /(?:^|\r?\n)[ \t]*<{4,}[ \t]*SEARCH[^\r\n]*\r?\n([\s\S]*?)\r?\n[ \t]*={4,}[ \t]*(?:\r?\n([\s\S]*?))?\r?\n[ \t]*>{4,}[ \t]*REPLACE/gi;
     let hm;
     while ((hm = hunkRegex.exec(bodyText)) !== null) {
-      hunks.push({ search: hm[1], replace: hm[2] });
+      hunks.push({ search: hm[1], replace: hm[2] ?? '' });
     }
     if (fp && hunks.length > 0) {
       patches.push({ file: fp, hunks });
+    } else if (fp) {
+      emptyPatchFiles.push(fp);
     }
   }
 
@@ -979,7 +982,7 @@ function extractPatchBlocks(rawText) {
     }
   }
 
-  return { patches, truncatedPatchFile };
+  return { patches, emptyPatchFiles, truncatedPatchFile };
 }
 
 function applyHunkToContent(sourceText, searchRaw, replaceRaw) {
@@ -1024,7 +1027,7 @@ function applyHunkToContent(sourceText, searchRaw, replaceRaw) {
     const startLine = matches[0];
     const updatedLines = [
       ...srcLines.slice(0, startLine),
-      replace,
+      ...(replace === '' ? [] : [replace]),
       ...srcLines.slice(startLine + trimmedSearch.length)
     ];
     return { ok: true, content: updatedLines.join('\n'), reason: 'trimmed-line match' };
@@ -1039,7 +1042,7 @@ function applyHunkToContent(sourceText, searchRaw, replaceRaw) {
 
 async function applyPatchesAndFiles(rawText, { bossBrief, allowedFiles = null } = {}) {
   const cleaned = stripThinkTags(rawText);
-  const { patches, truncatedPatchFile } = extractPatchBlocks(cleaned);
+  const { patches, emptyPatchFiles, truncatedPatchFile } = extractPatchBlocks(cleaned);
 
   // Remove <patch> blocks before extracting any full <file> blocks
   const withoutPatches = cleaned
@@ -1064,6 +1067,17 @@ async function applyPatchesAndFiles(rawText, { bossBrief, allowedFiles = null } 
   const writtenFiles = [];
   const failedPatches = [];
   const hunksAppliedCount = { total: 0 };
+
+  for (const emptyFp of emptyPatchFiles) {
+    if (!isPermitted(emptyFp)) continue;
+    if (patches.some(p => normalizeFileName(p.file) === emptyFp)) {
+      console.log('⚠️ Ignoring extra empty <patch> block for "' + emptyFp + '" (valid hunks exist for this file).');
+    } else {
+      const reason = 'patch block contained zero valid SEARCH/REPLACE hunks';
+      failedPatches.push({ file: emptyFp, reason });
+      console.log('⚠️ Failed patch on ' + emptyFp + ': ' + reason);
+    }
+  }
 
   for (const patch of patches) {
     const fp = normalizeFileName(patch.file);
@@ -1092,6 +1106,7 @@ async function applyPatchesAndFiles(rawText, { bossBrief, allowedFiles = null } 
 
     if (fileError) {
       failedPatches.push({ file: fp, reason: fileError });
+      console.log('⚠️ Failed patch on ' + fp + ': ' + fileError);
       continue;
     }
 
@@ -1103,7 +1118,9 @@ async function applyPatchesAndFiles(rawText, { bossBrief, allowedFiles = null } 
         const htmlContent = fs.existsSync('index.html') ? fs.readFileSync('index.html', 'utf8') : '';
         const syn = checkJsSyntax(finalContent, fp, htmlContent);
         if (!syn.ok) {
-          failedPatches.push({ file: fp, reason: 'patch broke JS syntax: ' + syn.error.slice(0, 140) });
+          const synReason = 'patch broke JS syntax: ' + syn.error.slice(0, 140);
+          failedPatches.push({ file: fp, reason: synReason });
+          console.log('⚠️ Failed patch on ' + fp + ': ' + synReason);
           continue;
         }
       }
@@ -1111,6 +1128,8 @@ async function applyPatchesAndFiles(rawText, { bossBrief, allowedFiles = null } 
       patchedFiles.push(fp);
       hunksAppliedCount.total += appliedHere;
       console.log('🩹 Patched ' + fp + ' (' + appliedHere + ' hunk(s), ' + original.length + ' -> ' + finalContent.length + ' bytes)');
+    } else if (appliedHere > 0 && working === original) {
+      console.log('ℹ️ Patch on ' + fp + ' made no changes (SEARCH === REPLACE).');
     }
   }
 
@@ -1926,12 +1945,17 @@ async function generateContractFile(fileSpec, { bossBrief, contract, reason = 'p
     'Boss Brief Summary: ' + bossBrief.summary,
     'Requirements:\n- ' + bossBrief.requirements.join('\n- '),
     '',
-    'LOCKED MASTER CONTRACT (obey 100% — sibling files are written simultaneously using these exact IDs, classes, CSS variables, exports, and file inputs):',
+    reason === 'parallel-wave2'
+      ? 'LOCKED MASTER CONTRACT (Wave 1 files are already written on disk below — verify exact exported names, class/object methods, and DOM IDs against the actual files):'
+      : 'LOCKED MASTER CONTRACT (obey 100% — sibling files are written simultaneously using these exact IDs, classes, CSS variables, exports, and file inputs):',
     formatContractForPrompt(contract, bossBrief),
     '',
     'Design Checklist:\n' + checklistText,
     '',
     fileSpecificHints,
+    reason === 'parallel-wave2'
+      ? '\nWAVE 2 ORCHESTRATION:\nindex.html, style.css, and ALL helper modules from Wave 1 are already written on disk and shown below. Inspect their ACTUAL exported functions, class methods, constructor signatures, and DOM IDs — NEVER call a method name that does not literally exist in the written helper modules.'
+      : '',
     extraContext ? '\nSPECIFIC INSTRUCTIONS:\n' + extraContext : '',
     Object.keys(existingFiles).length > 0
       ? '\nExisting repository files:\n' + formatFilesContext(existingFiles, bossBrief.shouldModifyData)
@@ -2569,34 +2593,6 @@ async function createSyntheticTestPng(page) {
   return Buffer.from(base64, 'base64');
 }
 
-async function hasDirectOrLabelListener(cdp, page, elHandle) {
-  try {
-    const isLabelWithFileFor = await elHandle.evaluate(el => {
-      if (el.tagName === 'LABEL') {
-        const fid = el.getAttribute('for');
-        if (fid) {
-          const target = document.getElementById(fid);
-          return target && target.type === 'file';
-        }
-        return Boolean(el.querySelector('input[type="file"]'));
-      }
-      return false;
-    });
-    if (isLabelWithFileFor) return true;
-    if (!cdp) return true;
-    const obj = await elHandle.evaluateHandle(el => el);
-    const { remoteObjectId } = await (async () => {
-      const desc = await cdp.send('Runtime.evaluate', { expression: '0' }).catch(() => null);
-      return { remoteObjectId: desc?.result?.objectId };
-    })();
-    void obj;
-    void remoteObjectId;
-    return true;
-  } catch (_) {
-    return true;
-  }
-}
-
 async function verifyTechnical(bossBrief, contract) {
   // Fast static contract check right before spinning up Chromium
   const staticIssues = runConsistencyAudit(contract);
@@ -2858,6 +2854,11 @@ async function verifyTechnical(bossBrief, contract) {
       await waitForAppReady(page, { domTimeout: 5000, loadTimeout: 1500, idleTimeout: 500, settleMs: 200 });
       const inp = page.locator('input[type="file"]').nth(fIdx);
       const inpId = (await inp.getAttribute('id')) || ('file-input-' + fIdx);
+      const acceptAttr = ((await inp.getAttribute('accept')) || '').toLowerCase();
+      if (acceptAttr && !/image|\*|\.png|\.jpe?g|\.webp/.test(acceptAttr)) {
+        console.log('⏭️ [Tech Debug] Skipping synthetic PNG upload on "#' + inpId + '" (accept="' + acceptAttr + '")');
+        continue;
+      }
       const beforeSnap = await capturePageSnapshot(page);
       await inp.setInputFiles({ name: 'test-doc.png', mimeType: 'image/png', buffer: testPngBuffer });
       await page.waitForTimeout(550);
@@ -2897,6 +2898,50 @@ async function verifyTechnical(bossBrief, contract) {
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(() => resolve()));
   }
+}
+
+function extractErrorTargetFiles(errorMsg, repoFiles) {
+  const found = [];
+  const matches = String(errorMsg || '').matchAll(/\b([a-zA-Z0-9_-]+\.(?:js|html|css|json|svg))(?::(\d+))?/gi);
+  for (const m of matches) {
+    const fn = normalizeFileName(m[1]);
+    if (repoFiles[fn] && !found.includes(fn)) {
+      found.push(fn);
+    }
+  }
+  return found;
+}
+
+function formatDebugFilesContext(filesObj, errorMsg, includeDataJson = true) {
+  const targetFiles = new Set(extractErrorTargetFiles(errorMsg, filesObj));
+  const normalizedErr = String(errorMsg || '').toLowerCase().replace(/[-_]/g, '');
+  const totalBytes = Object.values(filesObj).reduce((sum, c) => sum + c.length, 0);
+  const shouldCompactOthers = totalBytes > 45000 && targetFiles.size > 0;
+  const sigRegex = /^\s*(?:export\b|import\b|class\b|(?:async\s+)?function\*?\b|(?:static\s+|async\s+|get\s+|set\s+)?(?!(?:if|for|while|switch|catch|with|return|throw|new|typeof)\b)[a-zA-Z_$][a-zA-Z0-9_$]*\s*\([^)]*\)\s*\{|(?!(?:if|for|while|switch|catch|with|return|throw|new|typeof)\b)[a-zA-Z_$][a-zA-Z0-9_$]*\s*:\s*(?:async\s+)?(?:\([^)]*\)|[a-zA-Z_$][a-zA-Z0-9_$]*)\s*=>)/;
+
+  const entries = Object.entries(filesObj)
+    .filter(([file]) => includeDataJson || file !== 'data.json')
+    .map(([file, content]) => {
+      const stem = path.basename(file, path.extname(file)).toLowerCase().replace(/[-_]/g, '');
+      const isMentionedByStem = stem.length >= 4 && normalizedErr.includes(stem);
+      const isPrimary = targetFiles.has(file) || file === 'index.html' || isMentionedByStem;
+      if (isPrimary) {
+        const numbered = content
+          .split('\n')
+          .map((line, i) => String(i + 1).padStart(4, ' ') + ' | ' + line)
+          .join('\n');
+        return '--- FILE (PRIMARY — reference line numbers only; DO NOT include line numbers in SEARCH/REPLACE): ' + file + ' ---\n' + numbered;
+      }
+      if (shouldCompactOthers && file.endsWith('.js') && content.length > 8000) {
+        const sigLines = content.split('\n').filter(l => sigRegex.test(l));
+        if (sigLines.length > 0) {
+          return '--- FILE (SUMMARY SIGNATURES — full file on disk): ' + file + ' ---\n' + sigLines.join('\n');
+        }
+      }
+      return '--- FILE: ' + file + ' ---\n' + compactCodeForReview(content);
+    });
+
+  return entries.length > 0 ? entries.join('\n\n') : '(No files)';
 }
 
 async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFiles = [], maxFixAttempts = MAX_TECH_DEBUG_ATTEMPTS, label = 'דיבאג טכני (Playwright)' }) {
@@ -2941,21 +2986,24 @@ async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFile
       }
 
       const latestFiles = getRepoFiles();
+      const errorTargets = extractErrorTargetFiles(err.message, latestFiles);
       const fixPrompt = [
         'You are "דן" (dan). Strict technical verification failed on the app.',
         '',
         'FAILURE DETAILS:',
         err.message,
+        errorTargets.length > 0 ? 'LIKELY TARGET FILE(S): ' + errorTargets.join(', ') : '',
         '',
         'Current repository files:',
-        formatFilesContext(latestFiles, bossBrief.shouldModifyData),
+        formatDebugFilesContext(latestFiles, err.message, bossBrief.shouldModifyData),
         '',
         INFRA_RULES,
         '',
         'PRESERVE QUALITY & USE SURGICAL PATCHES:',
         '- Prefer compact <patch path="filename"> SEARCH/REPLACE blocks (do NOT rewrite whole 30KB-60KB files for a small fix!).',
+        '- NEVER include the reference line numbers ("  196 | ") inside your SEARCH or REPLACE blocks — copy exact raw code lines only.',
         '  Format:',
-        '  <patch path="style.css">',
+        '  <patch path="' + (errorTargets[0] || 'app.js') + '">',
         '  <<<<<<< SEARCH',
         '  exact existing lines',
         '  =======',
@@ -2964,7 +3012,7 @@ async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFile
         '  </patch>',
         '- Fix the root cause cleanly WITHOUT stripping down UI polish, realistic demo drawings, handle alignments, or visible primary controls.',
         '- Only output full <file path="filename">...</file> if a SEARCH/REPLACE patch cannot express the fix.'
-      ].join('\n');
+      ].filter(Boolean).join('\n');
 
       console.log('🔧 [Dan] Patching technical bug (attempt ' + (fixRound + 1) + '/' + maxFixAttempts + ')...');
       const fixRes = await callModelWithAutoContinue(fixPrompt, DAN_CODE_MODELS, {
@@ -2980,10 +3028,20 @@ async function runTechnicalDebugLoop({ bossBrief, contract, initialTruncatedFile
       const applied = await applyPatchesAndFiles(fixRes.text, { bossBrief });
       organizeAndCleanupUnusedAssets();
 
-      // Fallback for failed patches or truncated outputs
-      const retryFiles = [...new Set([...applied.failedPatches.map(f => f.file), ...applied.truncatedFiles])];
+      if (applied.allModified.length === 0) {
+        const snippet = stripThinkTags(fixRes.text).replace(/\s+/g, ' ').slice(0, 260);
+        console.log('⚠️ [Dan] Debug attempt produced ZERO file modifications. Failed patches=' + applied.failedPatches.length + '. Output snippet: ' + snippet);
+      }
+
+      // Fallback for failed patches, truncated outputs, OR silent zero-modification responses
+      const retryFiles = [...new Set([
+        ...applied.failedPatches.map(f => f.file),
+        ...applied.truncatedFiles,
+        ...(applied.allModified.length === 0 ? (errorTargets.length > 0 ? [errorTargets[0]] : ['app.js']) : [])
+      ])];
       for (const rf of retryFiles) {
-        const failReason = applied.failedPatches.find(f => f.file === rf)?.reason || 'truncated output';
+        const failReason = applied.failedPatches.find(f => f.file === rf)?.reason
+          || (applied.allModified.length === 0 ? 'zero edits extracted from model output' : 'truncated output');
         console.log('🔁 [Dan] Debug patch fallback on "' + rf + '" (' + failReason + ')...');
         const spec = (contract.files || []).find(f => f.path === rf) || { path: rf, owner: rf === 'style.css' ? 'lui' : 'dan' };
         const single = await generateContractFile(spec, {
@@ -3521,7 +3579,7 @@ async function runBossTieBreaker(bossBrief, { disputedItems, stillOpenItems, reg
 // MAIN ORCHESTRATOR
 // =========================
 async function main() {
-  console.log('🏗️ Starting Contract-First Parallel Pipeline: Boss Brief -> (Lui || Dan Proposals) -> (Lui || Dan Cross-Review) -> Boss Master Contract -> Parallel Write (Lui:style.css || Dan:HTML/JS) -> Consistency Audit & Alignment -> Hardened Playwright -> Punch List -> SEARCH/REPLACE Fix -> Closeout -> Boss Tie-Breaker');
+  console.log('🏗️ Starting Contract-First Two-Wave Pipeline: Boss Brief -> (Lui || Dan Proposals) -> (Lui || Dan Cross-Review) -> Boss Master Contract -> Wave 1 (style.css || index.html || helpers) -> Wave 2 (app.js) -> Consistency Audit & Alignment -> Hardened Playwright -> Punch List -> SEARCH/REPLACE Fix -> Closeout -> Boss Tie-Breaker');
   saveProgressLog();
 
   // 1. Boss Brief (Ultra-550B)
@@ -3544,17 +3602,32 @@ async function main() {
     }
   }
 
-  // 5. Parallel File Writing (Lui writes style.css || Dan writes index.html, app.js, extra modules)
-  console.log('\n⚡ [Parallel Write] Launching ' + contract.files.length + ' file(s) (concurrency=' + MAX_CONCURRENCY + '): ' + contract.files.map(f => f.owner + ':' + f.path).join(' | '));
-  const initialResults = await runWithConcurrency(contract.files, MAX_CONCURRENCY, async (fileSpec) => {
+  // 5. Two-Wave Parallel File Writing
+  // Wave 1: Lui (style.css) + Dan (index.html & helper modules) in parallel
+  // Wave 2: Dan (app.js) after Wave 1 so it sees exact DOM & helper method signatures
+  const wave1Files = contract.files.filter(f => f.path !== 'app.js');
+  const wave2Files = contract.files.filter(f => f.path === 'app.js');
+
+  console.log('\n⚡ [Wave 1 Parallel Write] Launching ' + wave1Files.length + ' file(s) (concurrency=' + MAX_CONCURRENCY + '): ' + wave1Files.map(f => f.owner + ':' + f.path).join(' | '));
+  const wave1Results = await runWithConcurrency(wave1Files, MAX_CONCURRENCY, async (fileSpec) => {
     return generateContractFile(fileSpec, { bossBrief, contract, reason: 'parallel-initial' });
   });
+
+  let wave2Results = [];
+  if (wave2Files.length > 0) {
+    console.log('\n⚡ [Wave 2 Orchestrator Write] Launching ' + wave2Files.map(f => f.path).join(', ') + ' with real Wave 1 modules...');
+    wave2Results = await runWithConcurrency(wave2Files, 1, async (fileSpec) => {
+      return generateContractFile(fileSpec, { bossBrief, contract, reason: 'parallel-wave2' });
+    });
+  }
+
+  const initialResults = [...wave1Results, ...wave2Results];
   organizeAndCleanupUnusedAssets();
 
   const wroteList = initialResults.filter(r => r.wrote).map(r => '`' + r.fileName + '`(' + r.owner + ')').join(', ') || 'ללא קבצים';
   const contTotal = initialResults.reduce((s, r) => s + (r.continuationsUsed || 0), 0);
   const truncFiles = initialResults.filter(r => r.truncated).map(r => r.fileName);
-  logEvent('**⚡ כתיבה מקבילה (' + formatWritesModelsSummary(initialResults) + '):** נכתבו ' + wroteList + (contTotal > 0 ? ' · ' + contTotal + ' auto-continue' : '') + (truncFiles.length > 0 ? ' · זוהתה קטיעה ב־' + truncFiles.map(f => '`' + f + '`').join(', ') : '') + '.');
+  logEvent('**⚡ כתיבה מקבילה (2 גלים · ' + formatWritesModelsSummary(initialResults) + '):** נכתבו ' + wroteList + (contTotal > 0 ? ' · ' + contTotal + ' auto-continue' : '') + (truncFiles.length > 0 ? ' · זוהתה קטיעה ב־' + truncFiles.map(f => '`' + f + '`').join(', ') : '') + '.');
 
   // If any file truncated during initial parallel build, complete it before consistency audit
   if (truncFiles.length > 0) {
